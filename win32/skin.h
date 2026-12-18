@@ -31,6 +31,7 @@ void StartButton(HDC dc, const RECT& r, int state);
 void TaskButton(HDC dc, const RECT& r, int state, bool attention, HICON icon, const std::wstring& title);
 void Tray(HDC dc, const RECT& r);
 void Clock(HDC dc, const RECT& r, const std::wstring& text);
+void BarLabel(HDC dc, const RECT& r, const std::wstring& text, UINT fmt);   // text on the bar, clock colours
 void Chevron(HDC dc, const RECT& r, bool expanded);
 
 // Start panel

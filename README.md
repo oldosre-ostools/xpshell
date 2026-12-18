@@ -320,6 +320,62 @@ Each source's position and background colour come along with its picture. xpshel
 those files (and dconf) and updates the desktop when one changes. Each monitor gets its own
 copy of the picture, except with Span.
 
+## Emoji (Win+. or Win+;)
+
+Like Windows 10's emoji panel: it opens by the text caret (Windows) or the pointer (Linux).
+Type to search names and keywords, Tab and Shift+Tab move between the categories, the arrow
+keys and Enter pick, Escape closes. Recently used emoji come first, and the circles at the
+bottom pick a skin tone for the emoji that have them. The emoji is typed into the window that
+had the focus.
+
+- **Linux:** the panel holds the keyboard while it is open, so the focus never leaves the
+  application; the emoji is typed with XTest, each code point mapped for a moment to a spare
+  keycode. Colour emoji need a colour emoji font (Noto Color Emoji).
+- **Windows / Wine:** xpshell's keyboard hook already takes the Windows key, so this panel
+  stands in for the system's; the emoji is typed with SendInput's Unicode keystrokes. Emoji are
+  drawn with DirectWrite's colour fonts (Segoe UI Emoji) where there are some, else in plain
+  GDI.
+
+The emoji list, names and keywords come from emojibase-data (MIT, see
+`third_party/emojibase-LICENSE`), turned into `common/emoji_data.inc` by
+`tools/emoji_gen.py`. Emoji newer than Unicode 15 are left out, since many installed fonts
+lack them.
+
+## Taskbar position and size
+
+Right-click the taskbar and untick **Lock the Taskbar** to change it:
+
+- **Move it:** drag an empty part of the bar to any edge of the screen. It goes to the edge the
+  pointer is nearest, as Windows does.
+- **Resize it:** drag the edge that faces the screen. A horizontal bar grows by whole rows (task
+  buttons then fill the rows), a vertical one by pixels.
+- On a vertical bar the Start button stays at the top, task buttons stack under it, and the
+  notification area and clock sit at the bottom. The bar's and tray's theme pictures are
+  turned on their side.
+- Start menus, the Run box and the desktop's icons keep clear of the bar wherever it is.
+
+Unlocked, the bar shows grips between its sections. The settings are `TaskbarEdge=`
+(bottom, top, left, right), `TaskbarRows=`, `TaskbarWidth=` (a vertical bar's width at 96 dpi)
+and `TaskbarLocked=`. On Windows, with Explorer running, the bar asks for its space through the
+AppBar API on that edge.
+
+## Toolbars
+
+Windows 98's taskbar toolbars: right-click the taskbar, **Toolbars**:
+
+- **Quick Launch:** Windows' own Quick Launch folder
+  (`%APPDATA%\Microsoft\Internet Explorer\Quick Launch`), or `~/.config/xpshell/Quick Launch` on
+  Linux (created with your browser, file manager and terminal). A Show Desktop button comes
+  first, as on XP.
+- **Desktop:** your desktop folder.
+- **Links:** Favorites\Links on Windows; GTK's bookmarks (the file managers' places) on Linux.
+- **New Toolbar...:** any folder.
+
+Each toolbar's right-click menu has **Show Text**, **Show Title**, **Open Folder** and **Close
+Toolbar**. Buttons that do not fit go behind a » chevron. With the taskbar unlocked, drag the
+grip after a toolbar to make it wider or narrower. Toolbars follow changes to their folders.
+They are kept as `Toolbars=` in settings.ini.
+
 ## Mouse pointer (Linux)
 
 xpshell sets its own pointer on its windows, and on the root window in a session, instead of
@@ -335,6 +391,9 @@ installed themes. If none can be found, it uses a built-in arrow, so there is al
 | Start menu | `StartMenuStyle=XP\|Classic\|Classic2`, `StartMenuSkin=auto\|Theme\|<skin name>`, `StartMenuSkinVariation=`, `StartMenuSkinOptions=CAPTION=1,SMALL_ICONS=0` in the same file | the same keys |
 | Pinned programs, top left of Start | Shortcuts in `%APPDATA%\xpshell\Pinned` | `.desktop` files in `~/.config/xpshell/pinned/` |
 | Wallpaper | Windows' own wallpaper, position and desktop colour | `Wallpaper=` (a picture, `none` or `auto`), `WallpaperStyle=fill\|fit\|stretch\|center\|tile\|span`, `WallpaperColor=#RRGGBB` |
+| Taskbar | `TaskbarEdge=`, `TaskbarRows=`, `TaskbarWidth=`, `TaskbarLocked=` | the same keys |
+| Toolbars | `Toolbars=<folder>*<flags>*<width>\|...` (folders or `:quicklaunch`, `:desktop`, `:links`; flags `t` text, `n` title) | the same key |
+| Emoji | `EmojiTone=`, `EmojiRecent=` | the same keys |
 | Scaling | System DPI | `Xft.dpi`, or `XPSHELL_SCALE=1.5` |
 | Icon theme | Shell icons | `XPSHELL_ICON_THEME=<name>` |
 
@@ -344,7 +403,10 @@ With no wallpaper set, both builds draw the same sky-and-hill picture.
 
 - Visual styles on Windows: balloon notifications keep the system's tooltip look.
 - Multiple monitors: the taskbar sits on the primary monitor only.
-- RetroBar's show-desktop button and vertical taskbars.
+- RetroBar's show-desktop button. Vertical bars turn the theme's horizontal pictures rather
+  than using a theme's own vertical parts.
+- Toolbars: the Address bar, and dragging toolbars around or dropping files onto them.
+- Emoji on Linux go in through XTest, which programs that ignore synthetic keys (rare) miss.
 - Open-Shell: only the Classic styles; its Windows 7 style, search box, jump lists and
   drag-and-drop editing of the menu are not there.
 - On Linux, task buttons use `_NET_WM_ICON`. Old X apps that only set legacy icon pixmaps

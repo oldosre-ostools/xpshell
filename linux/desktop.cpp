@@ -169,10 +169,11 @@ public:
 
         // Columns top-to-bottom from the top-left, stopping above the taskbar.
         int cellW = S(75), cellH = S(75);
-        int usable = h - Panel::Height() - S(8);
-        int x = S(4), y = S(6);
+        Rect wa = Panel::WorkArea(), scr = X::ScreenRect();
+        int top = wa.y - scr.y + S(6), usable = wa.bottom() - scr.y - S(8);
+        int x = wa.x - scr.x + S(4), y = top;
         for (auto& i : icons) {
-            if (y + cellH > usable) { y = S(6); x += cellW; }
+            if (y + cellH > usable) { y = top; x += cellW; }
             i.rc = { x, y, cellW, cellH };
             y += cellH;
         }
@@ -298,6 +299,9 @@ int g_refreshTimer = 0;
 } // namespace
 
 namespace Desktop {
+
+void OnWorkAreaChange() { if (g_desk) g_desk->Populate(); }
+
 
 void Create()
 {

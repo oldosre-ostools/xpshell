@@ -187,8 +187,8 @@ public:
     void Open()
     {
         int bw = S(347), bh = S(150);
-        Rect s = X::ScreenRect();
-        create(s.x + S(12), s.bottom() - Panel::Height() - bh - S(40), bw, bh, false,
+        Rect s = Panel::WorkArea();
+        create(s.x + S(12), s.bottom() - bh - S(40), bw, bh, false,
                ButtonPressMask | ButtonReleaseMask | PointerMotionMask | KeyPressMask | FocusChangeMask);
         XStoreName(dpy, win, "Run");
         X::SetWindowType(win, "_NET_WM_WINDOW_TYPE_DIALOG");
@@ -442,6 +442,7 @@ void OnKey(XKeyEvent& ev)
         case XK_e: Apps::Open(getenv("HOME") ? getenv("HOME") : "/"); break;
         case XK_d: case XK_m: X::SetShowingDesktop(!X::ShowingDesktop()); break;
         case XK_l: Apps::Spawn("loginctl lock-session || xdg-screensaver lock"); break;
+        case XK_period: case XK_semicolon: EmojiPicker::Toggle(); break;
         }
         return;
     }

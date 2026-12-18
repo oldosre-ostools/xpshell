@@ -670,6 +670,28 @@ void Layout(int x, int height)
     if (g_tips) RebuildTools();
 }
 
+// A vertical bar: the chevron on top, then rows of icons, inside `area`. Returns the height used.
+int LayoutGrid(RECT area)
+{
+    bool chevron = false;
+    int n = 0;
+    for (auto& ic : g_icons) { if (!ic.hidden && ic.userHidden) chevron = true; if (Shown(ic)) ++n; }
+    int w = area.right - area.left, step = Side() + Gap();
+    int cols = std::max(1, (w - S(8)) / step);
+    int y = area.top + S(4);
+    g_chevron = chevron ? RECT{ area.left + (w - S(15)) / 2, y, area.left + (w - S(15)) / 2 + S(15), y + S(15) } : RECT{};
+    if (chevron) y += S(22);
+    int left = area.left + (w - std::min(n, cols) * step + Gap()) / 2, i = 0;
+    for (auto& ic : g_icons) {
+        if (!Shown(ic)) { ic.rc = RECT{}; continue; }
+        int x = left + (i % cols) * step, yy = y + (i / cols) * step;
+        ic.rc = RECT{ x, yy, x + Side(), yy + Side() };
+        ++i;
+    }
+    if (g_tips) RebuildTools();
+    return (y - area.top) + ((n + cols - 1) / cols) * step + S(2);
+}
+
 void Paint(HDC dc)
 {
     for (auto& ic : g_icons)
@@ -709,13 +731,13 @@ void Paint(HDC dc)
 int HitTest(POINT client)
 {
     if (g_chevron.right > g_chevron.left) {
-        RECT hit{ g_chevron.left - S(3), 0, g_chevron.right + S(3), 10000 };
+        RECT hit{ g_chevron.left - S(3), g_chevron.top - S(3), g_chevron.right + S(3), g_chevron.bottom + S(3) };
         if (PtInRect(&hit, client)) return -2;
     }
     for (size_t i = 0; i < g_icons.size(); ++i) {
         const RECT& r = g_icons[i].rc;
         if (r.right <= r.left) continue;
-        RECT hit{ r.left - Gap() / 2, 0, r.right + Gap() / 2, 10000 };
+        RECT hit{ r.left - Gap() / 2, r.top - Gap() / 2, r.right + Gap() / 2, r.bottom + Gap() / 2 };
         if (PtInRect(&hit, client)) return (int)i;
     }
     return -1;

@@ -33,6 +33,7 @@ enum : UINT {
     WM_XP_MYCOMPUTER,
     WM_XP_APPBAR,
     WM_XP_REFRESHTASKS,
+    WM_XP_EMOJI,
 };
 
 enum class EndAction { LogOff, TurnOff, Restart };
@@ -102,6 +103,10 @@ namespace Theme {
     void  DrawStandByIcon(HDC dc, const RECT& rc);
 }
 
+namespace EmojiPicker {
+    void Toggle();                       // Win+. / Win+;: the emoji panel
+}
+
 namespace Taskbar {
     bool Create();
     HWND Window();
@@ -111,6 +116,9 @@ namespace Taskbar {
     void Invalidate();
     void Relayout();
     RECT StartButtonScreenRect();
+    int  Edge();                         // 0 bottom, 1 top, 2 left, 3 right
+    // Where a Start menu of w x h opens: beside the Start button, away from the bar's edge.
+    void PlaceMenu(int w, int h, int& x, int& y);
 }
 
 namespace Tray {
@@ -119,6 +127,7 @@ namespace Tray {
     LRESULT OnCopyData(const COPYDATASTRUCT* cds);
     int     Width();
     void    Layout(int x, int height);
+    int     LayoutGrid(RECT area);       // a vertical bar's tray; returns the height it needs
     void    Paint(HDC dc);
     int     HitTest(POINT client);
     bool    Mouse(UINT msg, POINT client);

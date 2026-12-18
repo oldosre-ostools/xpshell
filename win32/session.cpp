@@ -399,6 +399,7 @@ LRESULT CALLBACK KeyboardProc(int code, WPARAM wp, LPARAM lp)
             case 'R': PostMessageW(tb, WM_XP_RUN, 0, 0); break;
             case 'E': PostMessageW(tb, WM_XP_MYCOMPUTER, 0, 0); break;
             case 'D': case 'M': PostMessageW(tb, WM_XP_SHOWDESKTOP, 0, 0); break;
+            case VK_OEM_PERIOD: case VK_OEM_1: PostMessageW(tb, WM_XP_EMOJI, 0, 0); break;
             }
             return 1;
         }

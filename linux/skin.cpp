@@ -566,6 +566,14 @@ void Clock(cairo_t* cr, const Rect& r, const std::string& text)
     Text(cr, pClockLabel, Normal, text, c.w > 0 ? c : r, Draw::Center);
 }
 
+// Text on the bar itself (toolbar titles and buttons): the clock's colours without its frame.
+void BarLabel(cairo_t* cr, const Rect& r, const std::string& text, Draw::Align a)
+{
+    if (g_mss) { MText(cr, MsSkin::ClockText(), text, r, a); return; }
+    if (!Gtk()) { Draw::ShadowText(cr, text, r, S(11), C(0xFFFFFF), C(0x0B50A8), a); return; }
+    Text(cr, pClockLabel, Normal, text, r, a);
+}
+
 void Chevron(cairo_t* cr, const Rect& r, bool expanded, bool hot)
 {
     if (g_mss) {

@@ -82,6 +82,7 @@ namespace X {
     void   SetWindowType(Window w, const char* type);
     void   SetStates(Window w, std::initializer_list<const char*> states);
     void   SetStrutBottom(Window w, int height, int x1, int x2);
+    void   SetStrut(Window w, int edge, int thickness, int start, int end);   // edge: 0 left, 1 right, 2 top, 3 bottom
     void   SetSticky(Window w);
     Rect   ScreenRect();
     Time   Now();
@@ -189,6 +190,11 @@ namespace Sni {
 }
 
 // A plain XP tooltip (pale yellow box).
+namespace EmojiPicker {
+    void Toggle();                       // Win+. / Win+;: the emoji panel
+    bool IsOpen();
+}
+
 namespace Tooltip {
     void Show(const std::string& text, int x, int bottomY);
     void Hide();
@@ -202,10 +208,15 @@ namespace Panel {
     void OnRootProperty(Atom a);
     void OnClientProperty(Window w, Atom a);
     void OnForeignEvent(XEvent& ev);     // events for windows we do not own (tray icons)
-    int  Height();
+    int  Height();                 // one row of the bar (its thickness when it is horizontal)
     Rect StartButtonRect();
+    int  Edge();                   // 0 bottom, 1 top, 2 left, 3 right
+    Rect WorkArea();               // the screen less the bar
+    // Where a Start menu of w x h opens: beside the Start button, away from the bar's edge.
+    void PlaceMenu(int w, int h, int& x, int& y);
     void Invalidate();
     void OnScreenChange();
+    int  RunNewToolbar();          // xpshell --new-toolbar: pick a folder for a new toolbar
 }
 
 namespace StartMenu {
@@ -239,6 +250,7 @@ namespace Desktop {
     int  WatchFd();
     void OnWatch();
     void OnScreenChange();
+    void OnWorkAreaChange();       // the taskbar moved or changed size
 }
 
 namespace Session {

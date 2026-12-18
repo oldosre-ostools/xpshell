@@ -3,6 +3,7 @@
 // It runs as its own process with GTK 3 and saves to settings.ini; the shell notices the change.
 #include "xp.h"
 #include "../common/theme.h"
+#include "../common/toolbars.h"
 #include <gtk/gtk.h>
 #include <algorithm>
 #include <dirent.h>
@@ -442,3 +443,24 @@ int RunSettings()
 }
 
 } // namespace Wallpaper
+
+namespace Panel {
+
+// xpshell --new-toolbar: Windows' "New Toolbar" folder chooser; the shell sees settings.ini change.
+int RunNewToolbar()
+{
+    gtk_init(nullptr, nullptr);
+    GtkWidget* fc = gtk_file_chooser_dialog_new("New Toolbar", nullptr, GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
+                                                "_Cancel", GTK_RESPONSE_CANCEL, "_OK", GTK_RESPONSE_ACCEPT, nullptr);
+    const char* home = getenv("HOME");
+    if (home) gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(fc), home);
+    if (gtk_dialog_run(GTK_DIALOG(fc)) == GTK_RESPONSE_ACCEPT) {
+        gchar* p = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(fc));
+        if (p && !Toolbars::Has(p)) Toolbars::Toggle(p);
+        g_free(p);
+    }
+    gtk_widget_destroy(fc);
+    return 0;
+}
+
+} // namespace Panel

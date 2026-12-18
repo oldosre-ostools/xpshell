@@ -699,9 +699,9 @@ void Toggle()
     g_panel->Build();
     g_panel->LayoutItems();
     int ph = HeaderH() + g_panel->BodyH() + FooterH();
-    Rect sb = ::Panel::StartButtonRect();
-    int y = sb.h ? sb.y - ph : X::ScreenRect().bottom() - ph;
-    g_panel->moveResize(sb.x, y, PanelW(), ph);
+    int x, y;
+    ::Panel::PlaceMenu(PanelW(), ph, x, y);
+    g_panel->moveResize(x, y, PanelW(), ph);
     g_panel->show();
     Popups::Grab(g_panel->win);
     ::Panel::Invalidate();

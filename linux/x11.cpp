@@ -274,6 +274,18 @@ void SetStrutBottom(Window w, int height, int x1, int x2)
     XChangeProperty(dpy, w, A("_NET_WM_STRUT"), XA_CARDINAL, 32, PropModeReplace, (unsigned char*)strut, 4);
 }
 
+// A strut for a panel on one edge of the screen: thickness reserved from that edge of the root
+// window, over [start, end) along it.
+void SetStrut(Window w, int edge, int thickness, int start, int end)
+{
+    long strut[12] = {};
+    strut[edge] = thickness;                // left, right, top, bottom
+    strut[4 + edge * 2] = start;
+    strut[5 + edge * 2] = end - 1;
+    XChangeProperty(dpy, w, A("_NET_WM_STRUT_PARTIAL"), XA_CARDINAL, 32, PropModeReplace, (unsigned char*)strut, 12);
+    XChangeProperty(dpy, w, A("_NET_WM_STRUT"), XA_CARDINAL, 32, PropModeReplace, (unsigned char*)strut, 4);
+}
+
 void SetSticky(Window w)
 {
     long all = 0xFFFFFFFF;

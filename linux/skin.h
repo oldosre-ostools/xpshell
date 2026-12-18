@@ -34,6 +34,7 @@ void StartButton(cairo_t* cr, const Rect& r, int state);
 void TaskButton(cairo_t* cr, const Rect& r, int state, bool attention, cairo_surface_t* icon, const std::string& title);
 void Tray(cairo_t* cr, const Rect& r);
 void Clock(cairo_t* cr, const Rect& r, const std::string& text);
+void BarLabel(cairo_t* cr, const Rect& r, const std::string& text, Draw::Align a);   // text on the bar, clock colours
 void Chevron(cairo_t* cr, const Rect& r, bool expanded, bool hot);
 
 // Start panel

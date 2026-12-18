@@ -5,9 +5,95 @@
 #include <cstdio>
 #include <cmath>
 #include <ctime>
+#include "../common/toolbars.h"
+#include <gio/gio.h>
+#include <dirent.h>
+#include <fstream>
+#include <sys/stat.h>
+#include <X11/cursorfont.h>
 #include <X11/extensions/shape.h>
 
 namespace {
+
+// Where the bar sits and how big it is (settings.ini: TaskbarEdge, TaskbarRows, TaskbarWidth,
+// TaskbarLocked). A horizontal bar grows by whole rows; a vertical one by pixels.
+enum Edge { BOTTOM, TOP, LEFT, RIGHT };
+Edge g_edge = BOTTOM;
+int g_rows = 1;          // horizontal bars
+int g_vwidth = 0;        // vertical bars, at 96 dpi
+bool g_locked = true;
+
+void LoadGeometry()
+{
+    std::string e = XpTheme::Setting("TaskbarEdge", "bottom");
+    g_edge = e == "top" ? TOP : e == "left" ? LEFT : e == "right" ? RIGHT : BOTTOM;
+    g_rows = std::clamp(atoi(XpTheme::Setting("TaskbarRows", "1").c_str()), 1, 8);
+    g_vwidth = std::clamp(atoi(XpTheme::Setting("TaskbarWidth", "120").c_str()), 48, 800);
+    g_locked = XpTheme::Setting("TaskbarLocked", "1") != "0";
+}
+
+void SaveGeometry()
+{
+    static const char* names[] = { "bottom", "top", "left", "right" };
+    XpTheme::SetSetting("TaskbarEdge", names[g_edge]);
+    XpTheme::SetSetting("TaskbarRows", std::to_string(g_rows));
+    XpTheme::SetSetting("TaskbarWidth", std::to_string(g_vwidth));
+    XpTheme::SetSetting("TaskbarLocked", g_locked ? "1" : "0");
+}
+
+bool Vert() { return g_edge == LEFT || g_edge == RIGHT; }
+
+int RowH()
+{
+    int h = Skin::BarHeight();
+    return h ? h : S(30);
+}
+
+int Thickness() { return Vert() ? S(g_vwidth) : RowH() * g_rows; }
+
+Rect BarRect()
+{
+    Rect s = X::ScreenRect();
+    int t = std::min(Thickness(), Vert() ? s.w / 2 : s.h / 2);
+    switch (g_edge) {
+    case TOP: return Rect{ s.x, s.y, s.w, t };
+    case LEFT: return Rect{ s.x, s.y, t, s.h };
+    case RIGHT: return Rect{ s.right() - t, s.y, t, s.h };
+    default: return Rect{ s.x, s.bottom() - t, s.w, t };
+    }
+}
+
+// Paints a part drawn for a bottom bar (f gets a horizontal rectangle) into `r`, turned for
+// the bar's edge: the side that faces the screen stays facing it.
+template <class F> void Oriented(cairo_t* cr, Rect r, F f)
+{
+    if (g_edge == BOTTOM) { f(cr, r); return; }
+    cairo_save(cr);
+    cairo_rectangle(cr, r.x, r.y, r.w, r.h);
+    cairo_clip(cr);
+    if (g_edge == TOP) {
+        cairo_translate(cr, 0, r.y + r.bottom());
+        cairo_scale(cr, 1, -1);
+        f(cr, r);
+    } else {
+        if (g_edge == LEFT) { cairo_translate(cr, r.right(), r.y); cairo_rotate(cr, M_PI / 2); }
+        else { cairo_translate(cr, r.x, r.y); cairo_matrix_t m; cairo_matrix_init(&m, 0, 1, 1, 0, 0, 0); cairo_transform(cr, &m); }
+        f(cr, Rect{ 0, 0, r.h, r.w });
+    }
+    cairo_restore(cr);
+}
+
+// The dotted grip of an unlocked bar's sections, across the bar.
+void Gripper(cairo_t* cr, Rect r, bool vertical)
+{
+    Rgb dark = Skin::Gtk() ? Skin::MenuText(false, true) : C(0x0F3FA0), light = C(0xFFFFFF);
+    for (int i = 0;; i += S(4)) {
+        int x = vertical ? r.x + r.w / 2 - 1 : r.x + i, y = vertical ? r.y + i : r.y + r.h / 2 - 1;
+        if ((vertical && y + 2 > r.bottom()) || (!vertical && x + 2 > r.right())) break;
+        Draw::Fill(cr, Rect{ x + 1, y + 1, 2, 2 }, light);
+        Draw::Fill(cr, Rect{ x, y, 2, 2 }, dark);
+    }
+}
 
 struct Task {
     Window win;
@@ -16,13 +102,170 @@ struct Task {
     bool minimized = false, attention = false;
 };
 
-constexpr int HIT_NONE = -1, HIT_START = -2, HIT_TRAY = -3;
+constexpr int HIT_NONE = -1, HIT_START = -2, HIT_TRAY = -3, HIT_BAND = -4;
+
+// ---- toolbars ------------------------------------------------------------------------------
+
+struct BandButton {
+    std::string text, icon;
+    std::function<void()> action;
+    Rect rc;
+};
+
+struct Band {
+    Toolbars::Spec spec;
+    std::string dir, title;
+    std::vector<BandButton> items;
+    Rect rc, grip, rcTitle, rcChevron;
+    int shown = 0;               // buttons that fit; the rest go behind the chevron
+};
+
+std::string FileIcon(const std::string& path, bool dir)
+{
+    if (dir) return "folder";
+    std::string icon = "text-x-generic";
+    gboolean uncertain;
+    gchar* ct = g_content_type_guess(path.c_str(), nullptr, 0, &uncertain);
+    if (ct) {
+        GIcon* gi = g_content_type_get_icon(ct);
+        if (gi && G_IS_THEMED_ICON(gi)) {
+            for (const gchar* const* n = g_themed_icon_get_names(G_THEMED_ICON(gi)); n && *n; ++n)
+                if (Draw::ThemeIcon(*n, S(16))) { icon = *n; break; }
+        }
+        if (gi) g_object_unref(gi);
+        g_free(ct);
+    }
+    return icon;
+}
+
+std::string HomeDir() { const char* h = getenv("HOME"); return h ? h : "/"; }
+
+// The folder behind a toolbar. Quick Launch is created, with the usual programs, the first time.
+std::string BandFolder(const std::string& folder)
+{
+    if (folder == ":desktop") return Apps::UserDir("XDG_DESKTOP_DIR", "Desktop");
+    if (folder == ":quicklaunch") {
+        std::string d = Apps::ConfigDir() + "/Quick Launch";
+        struct stat st;
+        if (stat(d.c_str(), &st) != 0) {
+            mkdir(d.c_str(), 0755);
+            Apps::Load();
+            for (const char* cat : { "WebBrowser", "FileManager", "TerminalEmulator" })
+                if (const Apps::App* a = Apps::FindByCategory(cat)) {
+                    std::ifstream in(a->path, std::ios::binary);
+                    std::ofstream out(d + "/" + a->path.substr(a->path.rfind('/') + 1), std::ios::binary);
+                    out << in.rdbuf();
+                }
+        }
+        return d;
+    }
+    return folder;
+}
+
+std::vector<BandButton> BandItems(const std::string& folder, const std::string& dir)
+{
+    std::vector<BandButton> v;
+    if (folder == ":quicklaunch") {
+        // XP's "Show Desktop" button comes with Quick Launch
+        v.push_back(BandButton{ "Show Desktop", "user-desktop", [] { X::SetShowingDesktop(!X::ShowingDesktop()); }, {} });
+    }
+    if (folder == ":links") {
+        // GTK's bookmarks: the places file managers show in their side bars
+        std::ifstream f(HomeDir() + "/.config/gtk-3.0/bookmarks");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty()) continue;
+            size_t sp = line.find(' ');
+            std::string uri = line.substr(0, sp), name = sp == std::string::npos ? "" : line.substr(sp + 1);
+            if (name.empty()) {
+                gchar* p = g_filename_from_uri(uri.c_str(), nullptr, nullptr);
+                std::string path = p ? p : uri;
+                g_free(p);
+                name = path.substr(path.find_last_of('/') + 1);
+            }
+            v.push_back(BandButton{ name, "folder", [uri] { Apps::Open(uri); }, {} });
+        }
+        return v;
+    }
+    std::vector<std::pair<std::string, bool>> names;
+    if (DIR* d = opendir(dir.c_str())) {
+        while (dirent* e = readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            struct stat st;
+            std::string full = dir + "/" + e->d_name;
+            if (stat(full.c_str(), &st) != 0) continue;
+            names.push_back({ e->d_name, S_ISDIR(st.st_mode) });
+        }
+        closedir(d);
+    }
+    std::sort(names.begin(), names.end(), [](auto& a, auto& b) { return strcasecmp(a.first.c_str(), b.first.c_str()) < 0; });
+    for (auto& [n, isDir] : names) {
+        std::string full = dir + "/" + n;
+        BandButton b;
+        b.text = n;
+        b.icon = FileIcon(full, isDir);
+        b.action = [full] { Apps::Open(full); };
+        if (!isDir && n.size() > 8 && n.compare(n.size() - 8, 8, ".desktop") == 0) {
+            Apps::App a;
+            if (!Apps::ParseDesktopFile(full, a)) continue;
+            b.text = a.name;
+            b.icon = a.icon;
+            b.action = [a] { Apps::Launch(a); };
+        } else if (!isDir) {
+            size_t dot = n.rfind('.');
+            if (dot != std::string::npos && dot > 0) b.text = n.substr(0, dot);
+        }
+        v.push_back(b);
+    }
+    return v;
+}
+
+std::vector<Band> LoadBands()
+{
+    std::vector<Band> out;
+    for (auto& sp : Toolbars::Load()) {
+        Band b;
+        b.spec = sp;
+        b.dir = BandFolder(sp.folder);
+        const char* t = Toolbars::BuiltinTitle(sp.folder);
+        b.title = t ? t : sp.folder.substr(sp.folder.find_last_of('/') + 1);
+        b.items = BandItems(sp.folder, b.dir);
+        out.push_back(std::move(b));
+    }
+    return out;
+}
+
+int TextW(const std::string& t, int px = S(11))
+{
+    if (Skin::Gtk() && px == S(11)) return Skin::TextWidth(t) + S(2);   // the theme's font
+    static cairo_surface_t* s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    cairo_t* cr = cairo_create(s);
+    int w = Draw::TextWidth(cr, t, px);
+    cairo_destroy(cr);
+    return w;
+}
+
+// Text in the bar's own colours (the clock's), centred in r.
+void BarText(cairo_t* cr, const Rect& r, const std::string& text)
+{
+    Skin::BarLabel(cr, r, text, Draw::Center);
+}
+
+int ButtonW(const Band& b, const BandButton& it) { return b.spec.text ? S(28) + std::min(TextW(it.text), S(100)) : S(24); }
+
 
 class Bar : public XWin {
 public:
     std::vector<Task> tasks;
     std::vector<Rect> btn;
-    Rect rcStart, rcTasks, rcTray;
+    Rect rcStart, rcTasks, rcTray, rcClock, rcBands;
+    enum { DRAG_NONE, DRAG_MOVE, DRAG_SIZE, DRAG_BAND } drag = DRAG_NONE;
+    std::vector<Band> bands;
+    int dragBand = -1;           // DRAG_BAND: the toolbar being resized
+    int hotBand = -1, hotItem = -1, bandTipTimer = 0;
+    Rect tasksGrip;
+    Cursor sizeCursor = 0;
+    bool sizeCursorOn = false;
     Window active = 0;
     int hot = HIT_NONE;
     int pressed = HIT_NONE;
@@ -60,8 +303,11 @@ public:
         cairo_destroy(cr);
         cairo_surface_destroy(s);
 
-        int sw = Skin::StartButtonWidth(h);
-        rcStart = { 0, 0, sw ? sw : S(100), h };
+        bool vert = Vert();
+        int rowH = RowH();
+        int sw = Skin::StartButtonWidth(rowH);
+        if (!sw) sw = S(100);
+        rcStart = vert ? Rect{ 0, 0, std::min(sw, w), rowH } : Rect{ 0, 0, sw, h };
         clockW = cw + S(22);
         int visible = 0, collapsible = 0;
         for (auto& t : tray) if (t.visible) ++visible;
@@ -70,44 +316,344 @@ public:
             if (SniCollapsible(it)) ++collapsible;
         }
         if (!collapsible) expanded = false;
-        int chevronW = collapsible ? S(20) : 0;
-        int iconsW = visible ? S(8) + visible * (TraySide() + TrayGap()) : 0;
-        rcTray = { w - clockW - S(4) - iconsW - chevronW, 0, clockW + S(4) + iconsW + chevronW, h };
-        rcChevron = collapsible ? Rect{ rcTray.x + S(6), (h - S(15)) / 2, S(15), S(15) } : Rect{};
-        int ix = rcTray.x + chevronW + S(8);
+        std::vector<Rect> slots;   // where the icons go
+        int side = TraySide(), step = TraySide() + TrayGap();
+        if (!vert) {
+            int chevronW = collapsible ? S(20) : 0;
+            int iconsW = visible ? S(8) + visible * step : 0;
+            rcTray = { w - clockW - S(4) - iconsW - chevronW, 0, clockW + S(4) + iconsW + chevronW, h };
+            rcClock = { rcTray.right() - clockW, 0, clockW, h };
+            rcChevron = collapsible ? Rect{ rcTray.x + S(6), (h - S(15)) / 2, S(15), S(15) } : Rect{};
+            int ix = rcTray.x + chevronW + S(8);
+            for (int i = 0; i < visible; ++i, ix += step) slots.push_back(Rect{ ix, (h - side) / 2, side, side });
+        } else {
+            // at the foot of a vertical bar: the chevron, rows of icons, then the clock
+            int cols = std::max(1, (w - S(8)) / step), iconRows = (visible + cols - 1) / cols;
+            int chevronH = collapsible ? S(22) : 0, clockH = S(22);
+            int th = S(6) + chevronH + iconRows * step + clockH;
+            rcTray = { 0, h - th, w, th };
+            rcClock = { 0, h - clockH, w, clockH };
+            rcChevron = collapsible ? Rect{ (w - S(15)) / 2, rcTray.y + S(5), S(15), S(15) } : Rect{};
+            int left = (w - std::min(visible, cols) * step + TrayGap()) / 2;
+            for (int i = 0; i < visible; ++i)
+                slots.push_back(Rect{ left + (i % cols) * step, rcTray.y + S(4) + chevronH + (i / cols) * step, side, side });
+        }
         std::vector<int> pos;
+        size_t slot = 0;
         for (auto& t : tray) {
             if (!t.visible) continue;
-            XMoveResizeWindow(dpy, t.win, ix, (h - TraySide()) / 2, TraySide(), TraySide());
-            pos.push_back(ix);
-            ix += TraySide() + TrayGap();
+            Rect r = slots[slot++];
+            XMoveResizeWindow(dpy, t.win, r.x, r.y, side, side);
+            pos.push_back(r.x * 65536 + r.y);
         }
         if (pos != trayPos) { trayPos = pos; trayMoved = true; }
         for (auto* it : Sni::Items()) {
             if (!SniShown(it, expanded)) { it->rc = Rect{}; continue; }
-            it->rc = Rect{ ix, (h - TraySide()) / 2, TraySide(), TraySide() };
-            ix += TraySide() + TrayGap();
+            it->rc = slots[slot++];
         }
+
         int top = S(3), bottom = S(2), gap = S(3), maxW = S(160), minW = S(28);
         bool themed = Skin::TaskMetrics(top, bottom, gap, maxW, minW);
-        int left = rcStart.right() + (themed ? S(2) : S(6));
-        rcTasks = { left, top, rcTray.x - S(6) - left, h - top - bottom };
+        int grip = g_locked ? 0 : S(8);
         UpdateOrb();
         btn.clear();
         int n = (int)tasks.size();
-        if (!n) return;
-        int bw = std::min(maxW, (rcTasks.w - (n - 1) * gap) / n);
-        bw = std::max(bw, minW);
-        int x = rcTasks.x;
-        for (int i = 0; i < n; ++i) { btn.push_back(Rect{ x, rcTasks.y, bw, rcTasks.h }); x += bw + gap; }
+        if (!vert) {
+            int left = rcStart.right() + (themed ? S(2) : S(6));
+            rcBands = Rect{ left, 0, BandsWidth(), h };
+            LayoutBands();
+            left += rcBands.w + grip;
+            tasksGrip = grip ? Rect{ left - grip, 0, grip, h } : Rect{};
+            rcTasks = { left, top, rcTray.x - S(6) - left, h - top - bottom };
+            if (!n) return;
+            // rows of buttons, filled left to right, top to bottom
+            int rows = std::max(1, h / rowH);
+            int per = (n + rows - 1) / rows;
+            int bw = std::max(minW, std::min(maxW, (rcTasks.w - (per - 1) * gap) / per));
+            int bh = rowH - top - bottom;
+            for (int i = 0; i < n; ++i) {
+                int r = i / per, c = i % per;
+                btn.push_back(Rect{ rcTasks.x + c * (bw + gap), r * rowH + top, bw, bh });
+            }
+        } else {
+            int y = rcStart.bottom() + S(4);
+            rcBands = Rect{ 0, y, w, BandsHeight() };
+            LayoutBands();
+            y += rcBands.h + grip;
+            tasksGrip = Rect{};
+            rcTasks = { S(2), y, w - S(4), rcTray.y - S(4) - y };
+            int bh = rowH - top - bottom;
+            for (int i = 0; i < n; ++i) btn.push_back(Rect{ rcTasks.x, y + i * (bh + S(2)), rcTasks.w, bh });
+        }
+    }
+
+    // Toolbars (folders shown as buttons) sit between the Start button and the tasks.
+    int GripW() const { return g_locked ? 0 : S(8); }
+    int TitleW(const Band& b) const { return b.spec.title ? TextW(b.title) + S(10) : 0; }
+    int NaturalW(const Band& b) const
+    {
+        int w = GripW() + TitleW(b) + S(4);
+        for (auto& it : b.items) w += ButtonW(b, it);
+        return w;
+    }
+    int BandW(const Band& b) const
+    {
+        int nat = NaturalW(b);
+        return b.spec.width > 0 ? std::max(GripW() + S(24), (int)std::lround(b.spec.width * (S(1000) / 1000.0))) : nat;
+    }
+    int BandsWidth()
+    {
+        if (Vert()) return 0;
+        int total = 0;
+        for (auto& b : bands) total += BandW(b);
+        return std::min(total, w / 2);
+    }
+    int BandRowsH(const Band& b) const
+    {
+        // a vertical bar: buttons wrap across its width
+        int x = 0, rows = b.items.empty() ? 0 : 1, rowH = S(24);
+        for (auto& it : b.items) {
+            int bw = b.spec.text ? w - S(4) : ButtonW(b, it);
+            if (x + bw > w - S(4) && x > 0) { ++rows; x = 0; }
+            x += bw;
+        }
+        return rows * rowH;
+    }
+    int BandsHeight()
+    {
+        if (!Vert()) return 0;
+        int total = 0;
+        for (auto& b : bands) total += GripW() + (b.spec.title ? S(18) : 0) + BandRowsH(b) + S(4);
+        return std::min(total, h / 2);
+    }
+
+    void LayoutBands()
+    {
+        if (!Vert()) {
+            int x = rcBands.x, end = rcBands.right();
+            for (auto& b : bands) {
+                int bw = std::min(BandW(b), std::max(0, end - x));
+                b.rc = Rect{ x, 0, bw, RowH() };
+                b.grip = GripW() ? Rect{ x, S(4), S(4), RowH() - S(8) } : Rect{};
+                int ix = x + GripW();
+                b.rcTitle = b.spec.title ? Rect{ ix, 0, TitleW(b), RowH() } : Rect{};
+                ix += b.rcTitle.w;
+                int limit = x + bw - S(2);
+                b.shown = 0;
+                b.rcChevron = Rect{};
+                for (size_t i = 0; i < b.items.size(); ++i) {
+                    int bwid = ButtonW(b, b.items[i]);
+                    bool last = i + 1 == b.items.size();
+                    if (ix + bwid > limit - (last ? 0 : S(14))) {
+                        b.rcChevron = Rect{ limit - S(14), S(4), S(14), RowH() - S(8) };
+                        for (size_t k = i; k < b.items.size(); ++k) b.items[k].rc = Rect{};
+                        break;
+                    }
+                    b.items[i].rc = Rect{ ix, (RowH() - S(24)) / 2, bwid, S(24) };
+                    ix += bwid;
+                    ++b.shown;
+                }
+                x += bw;
+            }
+        } else {
+            int y = rcBands.y, end = rcBands.bottom();
+            for (auto& b : bands) {
+                int top = y;
+                b.grip = GripW() ? Rect{ S(4), y + S(2), w - S(8), S(4) } : Rect{};
+                y += GripW();
+                b.rcTitle = b.spec.title ? Rect{ S(4), y, w - S(8), S(18) } : Rect{};
+                y += b.rcTitle.h;
+                int x = S(2);
+                b.shown = 0;
+                b.rcChevron = Rect{};
+                for (auto& it : b.items) {
+                    int bw = b.spec.text ? w - S(4) : ButtonW(b, it);
+                    if (x + bw > w - S(2) && x > S(2)) { x = S(2); y += S(24); }
+                    if (y + S(24) > end) { it.rc = Rect{}; b.rcChevron = Rect{ w - S(18), end - S(20), S(14), S(18) }; continue; }
+                    it.rc = Rect{ x, y, bw, S(24) };
+                    x += bw;
+                    ++b.shown;
+                }
+                if (!b.items.empty()) y += S(24);
+                y += S(4);
+                b.rc = Rect{ 0, top, w, y - top };
+            }
+        }
+    }
+
+    void PaintBands(cairo_t* cr)
+    {
+        for (size_t bi = 0; bi < bands.size(); ++bi) {
+            Band& b = bands[bi];
+            if (b.grip.w) Gripper(cr, b.grip, !Vert());
+            if (b.rcTitle.w) BarText(cr, b.rcTitle, b.title);
+            for (size_t i = 0; i < b.items.size(); ++i) {
+                const BandButton& it = b.items[i];
+                if (!it.rc.w) continue;
+                if ((int)bi == hotBand && (int)i == hotItem) {
+                    // a flat button lights up under the pointer
+                    cairo_save(cr);
+                    Draw::RoundPath(cr, it.rc.x + 0.5, it.rc.y + 0.5, it.rc.w - 1, it.rc.h - 1, S(3));
+                    cairo_set_source_rgba(cr, 1, 1, 1, pressedBand ? 0.15 : 0.30);
+                    cairo_fill_preserve(cr);
+                    cairo_set_source_rgba(cr, 1, 1, 1, 0.65);
+                    cairo_set_line_width(cr, 1);
+                    cairo_stroke(cr);
+                    cairo_restore(cr);
+                }
+                int is = S(16), off = (int)bi == hotBand && (int)i == hotItem && pressedBand ? 1 : 0;
+                cairo_surface_t* ic = Draw::ThemeIcon(it.icon.empty() ? "application-x-executable" : it.icon, is);
+                if (!ic) ic = Draw::ThemeIcon("application-x-executable", is);
+                int ix = b.spec.text ? it.rc.x + S(4) : it.rc.x + (it.rc.w - is) / 2;
+                Draw::Icon(cr, ic, ix + off, it.rc.y + (it.rc.h - is) / 2 + off, is);
+                if (b.spec.text) {
+                    // the bar's own text colour: the clock's
+                    Rect tr{ ix + is + S(4), it.rc.y, it.rc.right() - (ix + is + S(4)), it.rc.h };
+                    Skin::BarLabel(cr, tr, it.text, Draw::Left);
+                }
+            }
+            if (b.rcChevron.w) BarText(cr, b.rcChevron, "\xC2\xBB");   // »
+        }
+    }
+
+    bool pressedBand = false;
+
+    // A toolbar's button or chevron under the point: band index, item (-2 for the chevron).
+    bool BandAt(int x, int y, int& band, int& item)
+    {
+        for (size_t bi = 0; bi < bands.size(); ++bi) {
+            const Band& b = bands[bi];
+            if (!b.rc.contains(x, y)) continue;
+            band = (int)bi;
+            item = -1;
+            if (b.rcChevron.w && b.rcChevron.contains(x, y)) item = -2;
+            for (size_t i = 0; i < b.items.size(); ++i) if (b.items[i].rc.w && b.items[i].rc.contains(x, y)) item = (int)i;
+            return true;
+        }
+        return false;
+    }
+
+    void BandMenu(int bi, int rx, int ry)
+    {
+        Band& b = bands[bi];
+        std::string folder = b.spec.folder;
+        auto edit = [folder](std::function<void(Toolbars::Spec&)> f) {
+            auto v = Toolbars::Load();
+            for (auto& sp : v) if (sp.folder == folder) f(sp);
+            Toolbars::Save(v);
+        };
+        MenuItem text; text.text = "Show Text"; text.check = b.spec.text ? 1 : 0;
+        text.action = [edit] { edit([](Toolbars::Spec& sp) { sp.text = !sp.text; sp.width = 0; }); };
+        MenuItem title; title.text = "Show Title"; title.check = b.spec.title ? 1 : 0;
+        title.action = [edit] { edit([](Toolbars::Spec& sp) { sp.title = !sp.title; }); };
+        std::string dir = b.dir;
+        MenuItem open; open.text = "Open Folder"; open.disabled = folder == ":links";
+        open.action = [dir] { Apps::Open(dir); };
+        MenuItem close; close.text = "Close Toolbar"; close.action = [folder] { Toolbars::Toggle(folder); };
+        MenuItem tb; tb.text = "Toolbars"; tb.submenu = [this] { return ToolbarsMenu(); };
+        Popups::ShowMenu({ text, title, MenuItem::Sep(), open, MenuItem::Sep(), tb, close }, rx, ry, g_edge == BOTTOM);
+    }
+
+    std::vector<MenuItem> ToolbarsMenu()
+    {
+        std::vector<MenuItem> v;
+        for (const char* f : { ":links", ":desktop", ":quicklaunch" }) {
+            MenuItem m;
+            m.text = Toolbars::BuiltinTitle(f);
+            m.check = Toolbars::Has(f) ? 1 : 0;
+            std::string folder = f;
+            m.action = [folder] { Toolbars::Toggle(folder); };
+            v.push_back(m);
+        }
+        for (auto& sp : Toolbars::Load()) {
+            if (Toolbars::BuiltinTitle(sp.folder)) continue;
+            MenuItem m;
+            m.text = sp.folder.substr(sp.folder.find_last_of('/') + 1);
+            m.check = 1;
+            std::string folder = sp.folder;
+            m.action = [folder] { Toolbars::Toggle(folder); };
+            v.push_back(m);
+        }
+        v.push_back(MenuItem::Sep());
+        MenuItem nt; nt.text = "New Toolbar...";
+        nt.action = [] {
+            char exe[4096];
+            ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+            if (n <= 0) return;
+            exe[n] = 0;
+            std::string esc;
+            for (char c : std::string(exe)) { if (c == '\'') esc += "'\\''"; else esc += c; }
+            Apps::Spawn("'" + esc + "' --new-toolbar");
+        };
+        v.push_back(nt);
+        return v;
+    }
+
+    void ReloadBands()
+    {
+        bands = LoadBands();
+        hotBand = hotItem = -1;
+        Layout();
+        redraw();
+    }
+
+    bool Fits(const Rect& r) const { return r.right() <= rcTasks.right() && r.bottom() <= rcTasks.bottom() + S(2); }
+
+    // The edge of the bar that faces the screen: drag it to resize an unlocked bar.
+    bool OnSizeEdge(int x, int y) const
+    {
+        int t = S(4);
+        switch (g_edge) {
+        case TOP: return y >= h - t;
+        case LEFT: return x >= w - t;
+        case RIGHT: return x < t;
+        default: return y < t;
+        }
+    }
+
+    void ApplyGeometry()
+    {
+        Panel::OnScreenChange();
+    }
+
+    // Moving: the bar goes to the edge the pointer is nearest, the screen cut by its diagonals.
+    void DragTo(int rx, int ry)
+    {
+        Rect s = X::ScreenRect();
+        if (drag == DRAG_MOVE) {
+            double fx = (double)(rx - s.x) / s.w, fy = (double)(ry - s.y) / s.h;
+            double d[4] = { 1 - fy, fy, fx, 1 - fx };   // bottom, top, left, right
+            int best = 0;
+            for (int i = 1; i < 4; ++i) if (d[i] < d[best]) best = i;
+            if (best != g_edge) { g_edge = (Edge)best; ApplyGeometry(); }
+            return;
+        }
+        int t = g_edge == TOP ? ry - s.y : g_edge == LEFT ? rx - s.x : g_edge == RIGHT ? s.right() - rx : s.bottom() - ry;
+        if (Vert()) {
+            int vw = std::clamp((int)std::lround(t / (S(1000) / 1000.0)), 48, (int)(s.w / 2 / (S(1000) / 1000.0)));
+            if (vw != g_vwidth) { g_vwidth = vw; ApplyGeometry(); }
+        } else {
+            int rows = std::clamp((t + RowH() / 2) / RowH(), 1, std::max(1, s.h / 2 / RowH()));
+            if (rows != g_rows) { g_rows = rows; ApplyGeometry(); }
+        }
+    }
+
+    void SetSizeCursor(bool on)
+    {
+        if (on == sizeCursorOn) return;
+        sizeCursorOn = on;
+        if (sizeCursor) XFreeCursor(dpy, sizeCursor);
+        sizeCursor = on ? XCreateFontCursor(dpy, Vert() ? XC_sb_h_double_arrow : XC_sb_v_double_arrow) : 0;
+        XDefineCursor(dpy, win, on ? sizeCursor : X::Arrow());
     }
 
     int HitTest(int x, int y)
     {
         if (rcStart.contains(x, y)) return HIT_START;
+        for (auto& b : bands) if (b.rc.contains(x, y)) return HIT_BAND;
         if (rcTray.contains(x, y)) return HIT_TRAY;
         for (size_t i = 0; i < btn.size(); ++i)
-            if (btn[i].contains(x, y) && btn[i].right() <= rcTasks.right()) return (int)i;
+            if (btn[i].contains(x, y) && Fits(btn[i])) return (int)i;
         return HIT_NONE;
     }
 
@@ -133,7 +679,7 @@ public:
         int bx = 0, by = 0;
         Window child;
         XTranslateCoordinates(dpy, win, root, 0, 0, &bx, &by, &child);
-        int x = bx + rcStart.x + (rcStart.w - w) / 2, y = by + (h - hh) / 2;
+        int x = bx + rcStart.x + (rcStart.w - w) / 2, y = by + rcStart.y + (rcStart.h - hh) / 2;
         if (orb && (w != orbW || hh != orbH)) DestroyOrb();
         if (!orb) {
             orbArgb = XGetSelectionOwner(dpy, X::A("_NET_WM_CM_S0")) != None;
@@ -241,7 +787,7 @@ public:
     void PaintTask(cairo_t* cr, size_t i)
     {
         Rect r = btn[i];
-        if (r.right() > rcTasks.right()) return;
+        if (!Fits(r)) return;
         auto& t = tasks[i];
         bool act = t.win == active && !t.minimized;
         bool hl = hot == (int)i;
@@ -267,15 +813,19 @@ public:
     void PaintTray(cairo_t* cr)
     {
         Rect r = rcTray;
-        Rect tr{ r.right() - clockW, r.y, clockW, r.h };
+        Rect tr = rcClock;
+        bool vert = Vert();
         if (Skin::Gtk()) {
-            Skin::Tray(cr, Rect{ r.x + S(2), r.y, r.w - S(2), r.h });
+            Rect tb = vert ? Rect{ r.x, r.y + S(2), r.w, r.h - S(2) } : Rect{ r.x + S(2), r.y, r.w - S(2), r.h };
+            Oriented(cr, tb, [](cairo_t* c, Rect q) { Skin::Tray(c, q); });
             Skin::Clock(cr, tr, clock);
         } else {
-            Draw::Gradient3(cr, r, C(0x2BA7F2), C(0x1391EB), C(0x0E76DA), 0.45);
-            Draw::VLine(cr, r.x, r.y, r.bottom(), C(0x0F46AE));
-            Draw::VLine(cr, r.x + 1, r.y, r.bottom(), C(0x6CC6F8));
-            Draw::HLine(cr, r.x, r.right(), r.y, C(0x7FD2FA));
+            Oriented(cr, r, [](cairo_t* c, Rect q) {
+                Draw::Gradient3(c, q, C(0x2BA7F2), C(0x1391EB), C(0x0E76DA), 0.45);
+                Draw::VLine(c, q.x, q.y, q.bottom(), C(0x0F46AE));
+                Draw::VLine(c, q.x + 1, q.y, q.bottom(), C(0x6CC6F8));
+                Draw::HLine(c, q.x, q.right(), q.y, C(0x7FD2FA));
+            });
             Draw::ShadowText(cr, clock, tr, S(11), C(0xFFFFFF), C(0x0B50A8), Draw::Center);
         }
 
@@ -286,7 +836,9 @@ public:
         }
 
         if (rcChevron.w && Skin::Gtk()) {
-            Skin::Chevron(cr, Rect{ rcChevron.x - S(2), S(3), rcChevron.w + S(4), h - S(6) }, expanded, false);
+            Rect cr2 = Vert() ? Rect{ rcChevron.x - S(4), rcChevron.y - S(2), rcChevron.w + S(8), rcChevron.h + S(4) }
+                              : Rect{ rcChevron.x - S(2), S(3), rcChevron.w + S(4), h - S(6) };
+            Skin::Chevron(cr, cr2, expanded, false);
         } else if (rcChevron.w) {
             // XP's round "show hidden icons" button: << when collapsed, >> when expanded.
             Rect c = rcChevron;
@@ -320,7 +872,7 @@ public:
         for (auto* it : Sni::Items()) {
             Rect r = it->rc;
             r.x -= TrayGap() / 2; r.w += TrayGap();
-            r.y = 0; r.h = h;
+            r.y -= TrayGap() / 2; r.h += TrayGap();
             if (it->rc.w && r.contains(x, y)) return it;
         }
         return nullptr;
@@ -342,7 +894,7 @@ public:
     bool TrayPress(XButtonEvent& b)
     {
         if (rcChevron.w) {
-            Rect hit{ rcChevron.x - S(3), 0, rcChevron.w + S(6), h };
+            Rect hit{ rcChevron.x - S(3), rcChevron.y - S(3), rcChevron.w + S(6), rcChevron.h + S(6) };
             if (hit.contains(b.x, b.y)) {
                 if (b.button == 1) { expanded = !expanded; ArmCollapse(); Layout(); redraw(); }
                 return true;
@@ -381,7 +933,12 @@ public:
                 if (i != hoverSni) continue;
                 int rx, ry;
                 ScreenPoint(i->rc.x + i->rc.w / 2, 0, rx, ry);
-                Tooltip::Show(i->tip, rx, ry - S(2));
+                if (g_edge == BOTTOM) Tooltip::Show(i->tip, rx, ry - S(2));
+                else {
+                    int bx, by;
+                    ScreenPoint(i->rc.x + i->rc.w / 2, i->rc.bottom(), bx, by);
+                    Tooltip::Show(i->tip, g_edge == LEFT ? bx + w : bx, g_edge == TOP ? by + S(30) : by - i->rc.h - S(2));
+                }
             }
         });
     }
@@ -516,13 +1073,19 @@ public:
     void paint(cairo_t* cr) override
     {
         Rect all{ 0, 0, w, h };
-        if (Skin::Gtk()) Skin::Bar(cr, all);
-        else {
-            Draw::Gradient3(cr, all, C(0x3D8CF5), C(0x245EDC), C(0x1B48C0), 0.3);
-            Draw::HLine(cr, 0, w, 0, C(0x0E3A9E));
-            Draw::HLine(cr, 0, w, 1, C(0x6AA8FA));
+        Oriented(cr, all, [](cairo_t* c, Rect q) {
+            if (Skin::Gtk()) { Skin::Bar(c, q); return; }
+            Draw::Gradient3(c, q, C(0x3D8CF5), C(0x245EDC), C(0x1B48C0), 0.3);
+            Draw::HLine(c, q.x, q.right(), q.y, C(0x0E3A9E));
+            Draw::HLine(c, q.x, q.right(), q.y + 1, C(0x6AA8FA));
+        });
+        if (!g_locked) {
+            // grips before the tasks (and the toolbars), as on an unlocked XP taskbar
+            if (Vert()) Gripper(cr, Rect{ S(4), rcTasks.y - S(7), w - S(8), S(4) }, false);
+            else Gripper(cr, Rect{ rcTasks.x - S(7), S(4), S(4), h - S(8) }, true);
         }
         PaintStart(cr);
+        PaintBands(cr);
         for (size_t i = 0; i < tasks.size() && i < btn.size(); ++i) PaintTask(cr, i);
         PaintTray(cr);
     }
@@ -590,7 +1153,10 @@ public:
         };
         MenuItem start; start.text = "Start Menu";
         start.submenu = [] { return StartMenu::StyleMenu(); };
-        std::vector<MenuItem> m = { desk, tm, run, MenuItem::Sep(), theme, start };
+        MenuItem toolbars; toolbars.text = "Toolbars"; toolbars.submenu = [this] { return ToolbarsMenu(); };
+        MenuItem lock; lock.text = "Lock the Taskbar"; lock.check = g_locked ? 1 : 0;
+        lock.action = [] { g_locked = !g_locked; SaveGeometry(); Panel::OnScreenChange(); };
+        std::vector<MenuItem> m = { toolbars, MenuItem::Sep(), desk, tm, run, MenuItem::Sep(), theme, start, MenuItem::Sep(), lock };
         if (!g_sessionMode) {
             MenuItem ex; ex.text = "Exit xpshell"; ex.action = [] { g_quit = true; };
             m.push_back(MenuItem::Sep());
@@ -616,13 +1182,124 @@ public:
             }
             break;
         case MotionNotify: {
+            if (drag == DRAG_BAND) {
+                // the band's right end follows the pointer
+                Band& b = bands[dragBand];
+                int nw = std::max(GripW() + S(24), ev.xmotion.x - b.rc.x);
+                b.spec.width = (int)std::lround(nw / (S(1000) / 1000.0));
+                Layout();
+                redraw();
+                break;
+            }
+            if (drag != DRAG_NONE) { DragTo(ev.xmotion.x_root, ev.xmotion.y_root); break; }
+            {
+                int bi = -1, it = -1;
+                BandAt(ev.xmotion.x, ev.xmotion.y, bi, it);
+                if (it < 0) bi = -1;
+                if (bi != hotBand || it != hotItem) {
+                    hotBand = bi;
+                    hotItem = it;
+                    redraw();
+                    Tooltip::Hide();
+                    if (bandTipTimer) { Timers::Cancel(bandTipTimer); bandTipTimer = 0; }
+                    if (bi >= 0) bandTipTimer = Timers::Add(500, [this] {
+                        bandTipTimer = 0;
+                        if (hotBand < 0 || hotItem < 0) return;
+                        const BandButton& b = bands[hotBand].items[hotItem];
+                        int rx, ry;
+                        ScreenPoint(b.rc.x + b.rc.w / 2, b.rc.y, rx, ry);
+                        Tooltip::Show(b.text, rx, g_edge == TOP ? ry + h + S(24) : ry - S(2));
+                    });
+                }
+            }
+            SetSizeCursor(!g_locked && OnSizeEdge(ev.xmotion.x, ev.xmotion.y));
             TrayHover(ev.xmotion.x, ev.xmotion.y);
             int ht = HitTest(ev.xmotion.x, ev.xmotion.y);
             if (ht != hot) { hot = ht; redraw(); }
             break;
         }
-        case LeaveNotify: hot = HIT_NONE; TrayHover(-1, -1); redraw(); break;
+        case LeaveNotify:
+            hot = HIT_NONE;
+            hotBand = hotItem = -1;
+            if (bandTipTimer) { Timers::Cancel(bandTipTimer); bandTipTimer = 0; }
+            TrayHover(-1, -1);
+            redraw();
+            break;
+        case ButtonRelease:
+            if (drag == DRAG_BAND && ev.xbutton.button == 1) {
+                drag = DRAG_NONE;
+                XUngrabPointer(dpy, CurrentTime);
+                int keep = bands[dragBand].spec.width;
+                std::string folder = bands[dragBand].spec.folder;
+                auto v = Toolbars::Load();
+                for (auto& sp : v) if (sp.folder == folder) sp.width = keep;
+                Toolbars::Save(v);
+                break;
+            }
+            if (drag != DRAG_NONE && ev.xbutton.button == 1) {
+                drag = DRAG_NONE;
+                XUngrabPointer(dpy, CurrentTime);
+                SaveGeometry();
+                SetSizeCursor(false);
+            }
+            if (pressedBand && ev.xbutton.button == 1) {
+                pressedBand = false;
+                int bi = -1, it = -1;
+                if (BandAt(ev.xbutton.x, ev.xbutton.y, bi, it) && bi == hotBand && it == hotItem && it >= 0) {
+                    auto act = bands[bi].items[it].action;
+                    redraw();
+                    if (act) act();
+                } else {
+                    redraw();
+                }
+            }
+            break;
         case ButtonPress: {
+            if (!g_locked && ev.xbutton.button == 1 && !Popups::AnyOpen() && !Vert()) {
+                // a grip after a toolbar resizes that toolbar
+                for (size_t bi = 0; bi < bands.size(); ++bi) {
+                    Rect g = bi + 1 < bands.size() ? bands[bi + 1].grip : tasksGrip;
+                    g.x -= S(2); g.w += S(4); g.y = 0; g.h = h;
+                    if (g.w > S(4) && g.contains(ev.xbutton.x, ev.xbutton.y)) {
+                        drag = DRAG_BAND;
+                        dragBand = (int)bi;
+                        XGrabPointer(dpy, win, False, ButtonReleaseMask | PointerMotionMask, GrabModeAsync, GrabModeAsync,
+                                     None, XCreateFontCursor(dpy, XC_sb_h_double_arrow), CurrentTime);
+                        break;
+                    }
+                }
+                if (drag == DRAG_BAND) break;
+            }
+            {
+                int bi = -1, it = -1;
+                if (BandAt(ev.xbutton.x, ev.xbutton.y, bi, it)) {
+                    if (Popups::AnyOpen()) Popups::CloseAll();
+                    Tooltip::Hide();
+                    if (ev.xbutton.button == 1 && it >= 0) { pressedBand = true; redraw(); break; }
+                    if (ev.xbutton.button == 1 && it == -2) {
+                        // the chevron: the buttons that did not fit, as a menu
+                        std::vector<MenuItem> m;
+                        Band& b = bands[bi];
+                        for (size_t k = b.shown; k < b.items.size(); ++k) {
+                            MenuItem mi; mi.text = b.items[k].text; mi.icon = b.items[k].icon; mi.action = b.items[k].action;
+                            m.push_back(mi);
+                        }
+                        Popups::ShowMenu(m, ev.xbutton.x_root, ev.xbutton.y_root, g_edge == BOTTOM);
+                        break;
+                    }
+                    if (ev.xbutton.button == 3) { BandMenu(bi, ev.xbutton.x_root, ev.xbutton.y_root); break; }
+                }
+            }
+            if (!g_locked && ev.xbutton.button == 1 && !Popups::AnyOpen()) {
+                // an unlocked bar: drag its inner edge to resize it, or an empty spot to move it
+                bool edge = OnSizeEdge(ev.xbutton.x, ev.xbutton.y);
+                if (edge || HitTest(ev.xbutton.x, ev.xbutton.y) == HIT_NONE) {
+                    drag = edge ? DRAG_SIZE : DRAG_MOVE;
+                    XGrabPointer(dpy, win, False, ButtonReleaseMask | PointerMotionMask, GrabModeAsync, GrabModeAsync,
+                                 None, edge ? sizeCursor : XCreateFontCursor(dpy, XC_fleur), CurrentTime);
+                    break;
+                }
+            }
             if (rcTray.contains(ev.xbutton.x, ev.xbutton.y)) {
                 if (Popups::AnyOpen()) Popups::CloseAll();
                 if (TrayPress(ev.xbutton)) break;
@@ -702,17 +1379,60 @@ Bar* g_bar = nullptr;
 
 namespace Panel {
 
-int Height()
+int Height() { return RowH(); }
+
+int Edge() { return g_edge; }
+
+Rect WorkArea()
 {
-    int h = Skin::BarHeight();
-    return h ? h : S(30);
+    Rect s = X::ScreenRect(), b = BarRect();
+    switch (g_edge) {
+    case TOP: return Rect{ s.x, b.bottom(), s.w, s.h - b.h };
+    case LEFT: return Rect{ b.right(), s.y, s.w - b.w, s.h };
+    case RIGHT: return Rect{ s.x, s.y, s.w - b.w, s.h };
+    default: return Rect{ s.x, s.y, s.w, s.h - b.h };
+    }
+}
+
+void PlaceMenu(int mw, int mh, int& x, int& y)
+{
+    Rect sb = StartButtonRect(), s = X::ScreenRect(), b = BarRect();
+    switch (g_edge) {
+    case TOP: x = sb.x; y = b.bottom(); break;
+    case LEFT: x = b.right(); y = sb.y; break;
+    case RIGHT: x = b.x - mw; y = sb.y; break;
+    default: x = sb.x; y = sb.y - mh; break;
+    }
+    if (!sb.h) { x = s.x; y = s.bottom() - mh; }
+    x = std::clamp(x, s.x, std::max(s.x, s.right() - mw));
+    y = std::clamp(y, s.y, std::max(s.y, s.bottom() - mh));
+}
+
+// Size hints and struts for the bar where it is now.
+void Place(Window w)
+{
+    Rect b = BarRect();
+    int rootW = DisplayWidth(dpy, scr), rootH = DisplayHeight(dpy, scr);
+    switch (g_edge) {
+    case TOP: X::SetStrut(w, 2, b.bottom(), b.x, b.right()); break;
+    case LEFT: X::SetStrut(w, 0, b.right(), b.y, b.bottom()); break;
+    case RIGHT: X::SetStrut(w, 1, rootW - b.x, b.y, b.bottom()); break;
+    default: X::SetStrut(w, 3, rootH - b.y, b.x, b.right()); break;
+    }
+    XSizeHints sh{};
+    sh.flags = PPosition | PMinSize | PMaxSize;
+    sh.x = b.x; sh.y = b.y;
+    sh.min_width = sh.max_width = b.w;
+    sh.min_height = sh.max_height = b.h;
+    XSetWMNormalHints(dpy, w, &sh);
 }
 
 void Create()
 {
+    LoadGeometry();
     g_bar = new Bar();
-    Rect s = X::ScreenRect();
-    g_bar->create(s.x, s.bottom() - Height(), s.w, Height(), false,
+    Rect b = BarRect();
+    g_bar->create(b.x, b.y, b.w, b.h, false,
                   ButtonPressMask | ButtonReleaseMask | PointerMotionMask | LeaveWindowMask);
     Window w = g_bar->win;
     XStoreName(dpy, w, "xpshell taskbar");
@@ -720,19 +1440,14 @@ void Create()
     X::SetStates(w, { "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_STICKY", "_NET_WM_STATE_SKIP_TASKBAR",
                       "_NET_WM_STATE_SKIP_PAGER" });
     X::SetSticky(w);
-    X::SetStrutBottom(w, Height(), s.x, s.right());
     // The bar never takes keyboard focus.
     XWMHints hints{};
     hints.flags = InputHint;
     hints.input = False;
     XSetWMHints(dpy, w, &hints);
-    XSizeHints sh{};
-    sh.flags = PPosition | PMinSize | PMaxSize;
-    sh.x = s.x; sh.y = s.bottom() - Height();
-    sh.min_width = sh.max_width = s.w;
-    sh.min_height = sh.max_height = Height();
-    XSetWMNormalHints(dpy, w, &sh);
+    Place(w);
 
+    g_bar->bands = LoadBands();
     g_bar->UpdateClock();
     g_bar->show();
     g_bar->AcquireTray();
@@ -744,9 +1459,35 @@ void Create()
         g_bar->Layout();
         g_bar->redraw();
     });
-    XMoveWindow(dpy, w, s.x, s.bottom() - Height());
+    XMoveWindow(dpy, w, b.x, b.y);
     g_bar->Refresh();
     Timers::Add(1000, [] { g_bar->UpdateClock(); }, true);
+    Desktop::OnWorkAreaChange();   // its icons keep clear of the bar
+
+    // Toolbars added from another process (New Toolbar...) or by editing settings.ini;
+    // and the toolbars' folders themselves, rescanned when a toolbar's contents change.
+    static std::string lastToolbars = XpTheme::Setting("Toolbars");
+    GFile* f = g_file_new_for_path((Apps::ConfigDir() + "/settings.ini").c_str());
+    GFileMonitor* mon = g_file_monitor_file(f, G_FILE_MONITOR_WATCH_MOVES, nullptr, nullptr);
+    g_object_unref(f);
+    if (mon)
+        g_signal_connect(mon, "changed", G_CALLBACK(+[](GFileMonitor*, GFile*, GFile*, GFileMonitorEvent, gpointer) {
+            std::string now = XpTheme::Setting("Toolbars");
+            if (now == lastToolbars || !g_bar) return;
+            lastToolbars = now;
+            g_bar->ReloadBands();
+        }), nullptr);
+    Timers::Add(3000, [] {
+        // cheap rescan: a folder's entry count or modification time changed
+        static std::string sig;
+        std::string now;
+        for (auto& b : g_bar->bands) {
+            struct stat st;
+            if (stat(b.dir.c_str(), &st) == 0) now += std::to_string(st.st_mtime) + ";";
+        }
+        if (!sig.empty() && now != sig) g_bar->ReloadBands();
+        sig = now;
+    }, true);
 }
 
 void Update() { if (g_bar) g_bar->Refresh(); }
@@ -798,17 +1539,14 @@ void OnForeignEvent(XEvent& ev) { if (g_bar) g_bar->TrayEvent(ev); }
 void OnScreenChange()
 {
     if (!g_bar) return;
-    Rect s = X::ScreenRect();
-    g_bar->moveResize(s.x, s.bottom() - Height(), s.w, Height());
-    X::SetStrutBottom(g_bar->win, Height(), s.x, s.right());
-    XSizeHints sh{};
-    sh.flags = PPosition | PMinSize | PMaxSize;
-    sh.x = s.x; sh.y = s.bottom() - Height();
-    sh.min_width = sh.max_width = s.w;
-    sh.min_height = sh.max_height = Height();
-    XSetWMNormalHints(dpy, g_bar->win, &sh);
+    Rect b = BarRect();
+    Place(g_bar->win);
+    g_bar->moveResize(b.x, b.y, b.w, b.h);
+    g_bar->w = b.w;
+    g_bar->h = b.h;
     g_bar->Layout();
     g_bar->redraw();
+    Desktop::OnWorkAreaChange();
 }
 
 } // namespace Panel

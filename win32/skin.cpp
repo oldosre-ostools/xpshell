@@ -357,6 +357,19 @@ void Clock(HDC dc, const RECT& r, const std::wstring& text)
     Text(dc, text, r, P.panelFg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 }
 
+// Text on the bar itself (toolbar titles and buttons): the clock's colours without its frame.
+void BarLabel(HDC dc, const RECT& r, const std::wstring& text, UINT fmt)
+{
+    if (g_mss) { MText(dc, MsSkin::ClockText(), text, r, fmt); return; }
+    if (!Gtk()) {
+        HGDIOBJ of = SelectObject(dc, Theme::Ui());
+        Theme::ShadowText(dc, text, r, fmt, RGB(255, 255, 255), RGB(0x0B, 0x50, 0xA8));
+        SelectObject(dc, of);
+        return;
+    }
+    Text(dc, text, r, P.panelFg, fmt);
+}
+
 void Chevron(HDC dc, const RECT& r0, bool expanded)
 {
     if (g_mss) { Paint(dc, r0, [&](const Surface& s, IRect b) { MsSkin::Chevron(s, b, expanded, Normal); }); return; }

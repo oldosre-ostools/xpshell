@@ -842,9 +842,8 @@ void Toggle()
     LayoutItems();
 
     int h = HeaderH() + BodyHeight() + FooterH();
-    RECT sb = Taskbar::StartButtonScreenRect();
-    int x = sb.left, y = sb.top - h;
-    if (!Taskbar::Window()) { RECT m = Platform::PrimaryMonitorRect(); y = m.bottom - h; }
+    int x, y;
+    Taskbar::PlaceMenu(PanelW(), h, x, y);
 
     HRGN rgn = CreateRoundRectRgn(0, 0, PanelW() + 1, h + S(12), S(12), S(12));  // round top corners only
     HRGN bottom = CreateRectRgn(0, h - S(8), PanelW(), h);

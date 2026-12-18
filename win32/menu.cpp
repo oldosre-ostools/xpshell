@@ -215,7 +215,8 @@ void Menu::Open(std::vector<Menus::Item> its, int x, int y, bool upward, int lvl
     RECT scrn = Platform::PrimaryMonitorRect();
     int sh = scrn.bottom - scrn.top;
     if (h > sh) { scrollable = true; h = sh; }
-    if (upward) y -= h;
+    if (os && osMain) Taskbar::PlaceMenu(w, h, x, y);   // beside the Start button, wherever the bar is
+    else if (upward) y -= h;
     if (x + w > scrn.right) x = std::max<int>(scrn.left, scrn.right - w);
     if (y + h > scrn.bottom) y = scrn.bottom - h;
     if (y < scrn.top) y = scrn.top;

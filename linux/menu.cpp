@@ -231,7 +231,8 @@ public:
         contentH = height;
         Rect scrn = X::ScreenRect();
         if (height > scrn.h) { scrollable = true; height = scrn.h; }
-        if (upward) y -= height;
+        if (osMain) ::Panel::PlaceMenu(width, height, x, y);   // beside the Start button, wherever the bar is
+        else if (upward) y -= height;
         if (x + width > scrn.right()) x = std::max(scrn.x, scrn.right() - width);
         if (y + height > scrn.bottom()) y = scrn.bottom() - height;
         if (y < scrn.y) y = scrn.y;

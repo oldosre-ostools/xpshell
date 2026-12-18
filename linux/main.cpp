@@ -37,12 +37,13 @@ int main(int argc, char** argv)
 {
     bool noDesktop = false;
     std::string themeArg;
-    bool bgSettings = false;
+    bool bgSettings = false, newToolbar = false;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--session")) g_sessionMode = true;
         else if (!strcmp(argv[i], "--no-desktop")) noDesktop = true;
         else if (!strcmp(argv[i], "--theme") && i + 1 < argc) themeArg = argv[++i];
         else if (!strcmp(argv[i], "--background-settings")) bgSettings = true;
+        else if (!strcmp(argv[i], "--new-toolbar")) newToolbar = true;
         else {
             fprintf(stderr,
                     "usage: xpshell [--session] [--no-desktop]\n"
@@ -60,6 +61,7 @@ int main(int argc, char** argv)
     root = RootWindow(dpy, scr);
     XSetErrorHandler(IgnoreXErrors);
     if (bgSettings) return Wallpaper::RunSettings();
+    if (newToolbar) return Panel::RunNewToolbar();
     signal(SIGCHLD, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
     setenv("XDG_CURRENT_DESKTOP", "XPShell", 0);
