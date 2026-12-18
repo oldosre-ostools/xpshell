@@ -1,0 +1,41 @@
+#!/bin/sh
+# Starts an xpshell desktop session. Display managers run this from xpshell.desktop.
+#   XPSHELL_WM=<command>   use a different window manager (e.g. "marco --replace").
+
+export XDG_CURRENT_DESKTOP=XPShell
+export XDG_SESSION_DESKTOP=xpshell
+export DESKTOP_SESSION=xpshell
+
+prefix=$(cd "$(dirname "$0")/.." && pwd)
+share="$prefix/share/xpshell"
+# Make the bundled Openbox theme visible to Openbox.
+export XDG_DATA_DIRS="$share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+# A session bus, if the display manager did not provide one.
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && command -v dbus-run-session >/dev/null 2>&1 && [ -z "$XPSHELL_IN_DBUS" ]; then
+    XPSHELL_IN_DBUS=1 exec dbus-run-session -- "$0" "$@"
+fi
+
+[ -f "$HOME/.Xresources" ] && command -v xrdb >/dev/null 2>&1 && xrdb -merge "$HOME/.Xresources"
+
+if [ -n "$XPSHELL_WM" ]; then
+    $XPSHELL_WM &
+elif command -v openbox >/dev/null 2>&1; then
+    openbox --config-file "$share/openbox/rc.xml" &
+elif command -v marco >/dev/null 2>&1; then
+    marco &
+elif command -v xfwm4 >/dev/null 2>&1; then
+    xfwm4 &
+elif command -v metacity >/dev/null 2>&1; then
+    metacity &
+else
+    echo "xpshell-session: no window manager found (install openbox)" >&2
+fi
+wm=$!
+
+# Give the window manager a moment to claim the screen before the panel appears.
+sleep 0.5
+xpshell --session
+status=$?
+[ -n "$wm" ] && kill "$wm" 2>/dev/null
+exit $status

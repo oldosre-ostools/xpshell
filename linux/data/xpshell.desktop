@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=xpshell
+Comment=Windows XP-style desktop
+Exec=xpshell-session
+TryExec=xpshell
+Type=Application
+DesktopNames=XPShell
