@@ -396,21 +396,26 @@ std::shared_ptr<const Os::Skin> CurrentSkin()
     static std::shared_ptr<const Os::Skin> cached;
     static std::string key;
     bool two = Style() == "Classic2";
-    std::string name = XpTheme::Setting("StartMenuSkin", "Classic Skin");
-    std::string var = XpTheme::Setting("StartMenuSkinVariation");
+    const XpTheme::Theme& theme = Skin::Theme();
+    std::string name, var;
+    bool automatic;
+    Os::Chosen(theme, name, var, automatic);
     std::string opts = XpTheme::Setting("StartMenuSkinOptions", "CAPTION=1");
-    std::string k = name + "|" + var + "|" + opts + "|" + (two ? "2" : "1") + "|" + std::to_string(S(1000));
+    std::string k = name + "|" + var + "|" + opts + "|" + (two ? "2" : "1") + "|" + std::to_string(S(1000)) + "|" +
+                    theme.name + "|" + theme.dir;
     if (cached && k == key) return cached;
-    auto all = Os::Available();
-    const Os::Entry* e = nullptr;
-    for (auto& x : all) if (x.name == name) e = &x;
-    if (!e) for (auto& x : all) if (x.name == "Classic Skin") e = &x;
-    if (!e && !all.empty()) e = &all[0];
     auto sk = std::make_shared<Os::Skin>();
-    std::string err;
-    if (!e || !Os::Load(e->path, two, var, opts, *sk, err)) {
-        if (e) fprintf(stderr, "xpshell: start menu skin: %s\n", err.c_str());
-        sk->twoColumns = two;   // built-in defaults: a plain classic menu
+    if (name == "Theme") {
+        Os::ThemeSkin(two, opts, Skin::MenuPainter(), S(1000) / 1000.0, *sk);
+    } else {
+        auto all = Os::Available();
+        const Os::Entry* e = nullptr;
+        for (auto& x : all) if (x.name == name) e = &x;
+        std::string err;
+        if (!e || !Os::Load(e->path, two, var, opts, *sk, err)) {
+            if (e) fprintf(stderr, "xpshell: start menu skin: %s\n", err.c_str());
+            Os::ThemeSkin(two, opts, Skin::MenuPainter(), S(1000) / 1000.0, *sk);   // the theme's own look instead
+        }
     }
     cached = sk;
     key = k;
@@ -716,16 +721,28 @@ std::vector<MenuItem> StyleMenu()
         v.push_back(m);
     }
     v.push_back(MenuItem::Sep());
-    std::string cur = XpTheme::Setting("StartMenuSkin", "Classic Skin");
+    std::string cur, curVar;
+    bool automatic;
+    Os::Chosen(Skin::Theme(), cur, curVar, automatic);
     MenuItem skins;
     skins.text = "Classic Skin";
     skins.disabled = style == "XP";
-    skins.submenu = [cur] {
+    skins.submenu = [cur, automatic] {
         std::vector<MenuItem> v;
+        MenuItem m;
+        m.text = "Match Desktop Theme";
+        m.check = automatic ? 2 : 0;
+        m.action = [] { Apply("StartMenuSkin", "auto"); Apply("StartMenuSkinVariation", ""); };
+        v.push_back(m);
+        m.text = "Desktop Theme";
+        m.check = !automatic && cur == "Theme" ? 2 : 0;
+        m.action = [] { Apply("StartMenuSkin", "Theme"); Apply("StartMenuSkinVariation", ""); };
+        v.push_back(m);
+        v.push_back(MenuItem::Sep());
         for (auto& e : Os::Available()) {
             MenuItem m;
             m.text = e.name;
-            m.check = e.name == cur ? 2 : 0;
+            m.check = !automatic && e.name == cur ? 2 : 0;
             std::string n = e.name;
             m.action = [n] { Apply("StartMenuSkin", n); Apply("StartMenuSkinVariation", ""); };
             v.push_back(m);
@@ -738,17 +755,18 @@ std::vector<MenuItem> StyleMenu()
         if (e.name != cur || style == "XP") continue;
         if (!e.variations.empty()) {
             std::vector<std::string> vars = e.variations;
-            std::string cv = XpTheme::Setting("StartMenuSkinVariation");
+            std::string cv = curVar, skinName = cur;
             MenuItem vm;
             vm.text = "Variation";
-            vm.submenu = [vars, cv] {
+            vm.submenu = [vars, cv, skinName] {
                 std::vector<MenuItem> v;
                 for (size_t i = 0; i < vars.size(); ++i) {
                     MenuItem m;
                     m.text = vars[i];
                     m.check = (cv == vars[i] || (cv.empty() && i == 0)) ? 2 : 0;
                     std::string n = i == 0 ? "" : vars[i];
-                    m.action = [n] { Apply("StartMenuSkinVariation", n); };
+                    // picking a variation pins the skin it belongs to
+                    m.action = [n, skinName] { Apply("StartMenuSkin", skinName); Apply("StartMenuSkinVariation", n); };
                     v.push_back(m);
                 }
                 return v;

@@ -82,6 +82,15 @@ void OsText(cairo_t* cr, const std::string& text, IRect r, const Os::Font& f, RG
     cairo_restore(cr);
 }
 
+int ThemeTextWidth(const std::string& text, bool bold, int px = S(11))
+{
+    static cairo_surface_t* s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    cairo_t* cr = cairo_create(s);
+    int w = Draw::TextWidth(cr, text, px, bold);
+    cairo_destroy(cr);
+    return w + S(4);
+}
+
 // The user's picture: ~/.face, or the AccountsService icon.
 cairo_surface_t* UserPicture()
 {
@@ -193,16 +202,23 @@ public:
             sp.separator = items[i].separator;
             sp.submenu = (bool)items[i].submenu;
             sp.column = items[i].column;
-            Os::Font f = os->items[KindOf(i)].font;
-            if (items[i].bold) f.bold = true;
-            OsMeasure(items[i].text, f, sp.textW, sp.textH);
+            if (os->painter) {
+                // the desktop theme's menu text, measured as ordinary menus measure it
+                Skin::MenuTextSize(items[i].text, items[i].bold, sp.textW, sp.textH);
+                sp.textW += S(4);
+            } else {
+                Os::Font f = os->items[KindOf(i)].font;
+                if (items[i].bold) f.bold = true;
+                OsMeasure(items[i].text, f, sp.textW, sp.textH);
+            }
             specs.push_back(sp);
         }
         int width, height;
         rects.clear();
         if (osMain) {
             int cw = 0, ch = 0;
-            OsMeasure(caption, os->captionFont, cw, ch);
+            if (os->painter) cw = ThemeTextWidth(caption, true, S(13)), ch = S(16);
+            else OsMeasure(caption, os->captionFont, cw, ch);
             L = Os::LayoutMain(*os, specs, cw, ch, k);
             width = L.w;
             height = L.h;
@@ -230,7 +246,7 @@ public:
         Image im;
         im.alloc(w, h);
         Surface s = surfaceOf(im);
-        if (osMain) Os::PaintMainBackground(s, *os, L, k);
+        if (osMain) Os::PaintMainBackground(s, *os, L, k, caption);
         else Os::PaintSubBackground(s, *os, IRect{ 0, 0, w, h }, k);
         Surface view = s;
         view.clip = IRect{ 0, ViewTop(), w, h - ViewTop() };
@@ -286,13 +302,19 @@ public:
             }
             if (items[i].submenu)
                 text.r = std::min(text.r, r.right() - (int)std::lround((os->items[kind].arrowPad[0] + os->items[kind].arrowPad[1] + os->items[kind].arrowW) * k));
+            if (os->painter) {
+                Rect tr{ text.l, text.t, text.w(), text.h() };
+                if (Skin::Gtk()) Skin::MenuItemText(cr, tr, items[i].text, hl, items[i].disabled, items[i].bold);
+                else Draw::Text(cr, items[i].text, tr, S(11), Rgb{ fg.r / 255.0, fg.g / 255.0, fg.b / 255.0 }, Draw::Left, items[i].bold);
+                continue;
+            }
             Os::Font f = os->items[kind].font;
             if (items[i].bold) f.bold = true;
             OsText(cr, items[i].text, text, f, fg, 0, false, os->items[kind].glow, RGBA{ 255, 255, 255, 255 });
         }
         cairo_restore(cr);
         if (osMain) {
-            if (!L.captionText.empty())
+            if (!L.captionText.empty() && !os->painter)   // a theme skin's title bar draws its own caption
                 OsText(cr, caption, L.captionText, os->captionFont, os->captionColor, 0, true, os->captionGlowSize, os->captionGlow);
             if (!L.userImage.empty())
             {

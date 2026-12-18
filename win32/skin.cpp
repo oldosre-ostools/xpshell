@@ -576,4 +576,115 @@ void Button(HDC dc, const RECT& r, const std::wstring& label, bool hot, bool isD
     Text(dc, label, c, P.text, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 }
 
+// ---- the classic Start menu in the desktop theme ---------------------------------------------
+
+namespace {
+
+// GDI on an Os surface (the menu's premultiplied image), limited to `r`: the pixels go into a
+// DIB, `f` draws there in the surface's coordinates, and they come back opaque.
+template <class F> void OnSurface(const Surface& s, IRect r, F f)
+{
+    IRect c = isect(s.clip, r);
+    if (c.empty()) return;
+    int w = c.w(), h = c.h();
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    uint32_t* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, (void**)&bits, nullptr, 0);
+    if (!bmp) return;
+    for (int y = 0; y < h; ++y) memcpy(bits + (size_t)y * w, s.at(c.l, c.t + y), (size_t)w * 4);
+    HDC dc = CreateCompatibleDC(nullptr);
+    HGDIOBJ old = SelectObject(dc, bmp);
+    SetViewportOrgEx(dc, -c.l, -c.t, nullptr);
+    SetBkMode(dc, TRANSPARENT);
+    f(dc);
+    GdiFlush();
+    for (int y = 0; y < h; ++y) {
+        uint32_t* d = s.at(c.l, c.t + y);
+        for (int x = 0; x < w; ++x) d[x] = bits[(size_t)y * w + x] | 0xff000000u;
+    }
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    DeleteObject(bmp);
+}
+
+RECT RC(IRect r) { return RECT{ r.l, r.t, r.r, r.b }; }
+
+struct ThemePainter : Os::Painter {
+    void Background(const Surface& s, IRect r) override
+    {
+        OnSurface(s, r, [&](HDC dc) {
+            if (Gtk()) { MenuBackground(dc, RC(r)); return; }
+            RECT a = RC(r);   // Luna: white with XP's grey menu border
+            HBRUSH w = CreateSolidBrush(RGB(255, 255, 255));
+            FillRect(dc, &a, w);
+            DeleteObject(w);
+            HBRUSH b = CreateSolidBrush(RGB(0xAC, 0xA8, 0x99));
+            FrameRect(dc, &a, b);
+            DeleteObject(b);
+        });
+    }
+
+    // The theme's title bar turned on its side, title running bottom to top (the Windows 9x /
+    // 2000 banner): drawn into its own DIB lying down, then turned.
+    void Caption(const Surface& s, IRect strip, const std::string& text) override
+    {
+        int len = strip.h(), across = strip.w();
+        if (len <= 0 || across <= 0) return;
+        Image bar;
+        bar.alloc(len, across);
+        Surface bs = surfaceOf(bar);
+        int n = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+        std::wstring title(n > 0 ? n - 1 : 0, 0);
+        if (n > 1) MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, &title[0], n);
+        OnSurface(bs, IRect{ 0, 0, len, across }, [&](HDC dc) {
+            RECT r{ 0, 0, len, across };
+            if (Gtk()) { DialogTitle(dc, r, title); return; }
+            Theme::Gradient(dc, r, RGB(0x3D, 0x95, 0xFF), RGB(0x00, 0x46, 0xC8));   // Luna's title bar
+            HGDIOBJ of = SelectObject(dc, Theme::UiBold());
+            SetTextColor(dc, RGB(255, 255, 255));
+            RECT tr{ S(8), 0, len - S(8), across };
+            DrawTextW(dc, title.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(dc, of);
+        });
+        // turn it: bar (u, v) lands on (strip.l + v, strip.b - 1 - u)
+        for (int y = strip.t; y < strip.b; ++y) {
+            if (y < s.clip.t || y >= s.clip.b) continue;
+            int u = strip.b - 1 - y;
+            for (int x = strip.l; x < strip.r; ++x) {
+                if (x < s.clip.l || x >= s.clip.r) continue;
+                *s.at(x, y) = bar.px[(size_t)(x - strip.l) * len + u];
+            }
+        }
+    }
+
+    void Selection(const Surface& s, IRect r, bool disabled) override
+    {
+        if (disabled && !Gtk()) return;
+        OnSurface(s, r, [&](HDC dc) { MenuItem(dc, RC(r), true); });
+    }
+
+    void Separator(const Surface& s, IRect r) override
+    {
+        OnSurface(s, r, [&](HDC dc) { MenuSeparator(dc, RC(r)); });
+    }
+
+    RGBA Text(bool hot, bool disabled) override
+    {
+        COLORREF c = MenuText(hot, disabled);
+        return RGBA{ GetRValue(c), GetGValue(c), GetBValue(c), 255 };
+    }
+
+    int Inset() override { return Gtk() ? MenuInset() : S(3); }
+    int CaptionWidth() override { return Gtk() ? DialogTitleHeight() : S(26); }
+};
+
+} // namespace
+
+std::shared_ptr<Os::Painter> MenuPainter() { return std::make_shared<ThemePainter>(); }
+
 } // namespace Skin

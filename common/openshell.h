@@ -13,6 +13,8 @@
 // arrows, separators, the user picture frame and name, and the sub-menus. Layout and drawing
 // follow MenuContainer.cpp / MenuPaint.cpp. Text and icons are drawn by the platforms.
 #pragma once
+#include "theme.h"
+#include <memory>
 #include "fx/fxthemes.h"
 #include <map>
 #include <memory>
@@ -50,6 +52,20 @@ struct ItemSkin {
 };
 
 enum Kind { MAIN, MAIN_SEP, MAIN2, MAIN2_SEP, SUB, SUB_SEP, KIND_COUNT };
+
+// A skin drawn by the active desktop theme (GTK, .msstyles, RetroBar or Luna) instead of
+// Open-Shell bitmaps: each platform paints these parts with its own theme code. Rectangles
+// are in pixels; the surface is the menu's own image.
+struct Painter {
+    virtual ~Painter() {}
+    virtual void Background(const Surface& s, IRect r) = 0;               // a whole menu, frame included
+    virtual void Caption(const Surface& s, IRect strip, const std::string& text) = 0;   // title-bar strip, bottom to top
+    virtual void Selection(const Surface& s, IRect r, bool disabled) = 0;
+    virtual void Separator(const Surface& s, IRect r) = 0;
+    virtual RGBA Text(bool hot, bool disabled) = 0;
+    virtual int  Inset() = 0;                                            // the menu frame's thickness
+    virtual int  CaptionWidth() = 0;                                     // the strip's width (a title bar's height)
+};
 
 struct Skin {
     std::string name, path;
@@ -97,6 +113,8 @@ struct Skin {
     // bitmaps by id, decoded (premultiplied); mask and tint applied
     std::map<int, Image> bitmaps;
     const Image* Bitmap(int id) const;
+
+    std::shared_ptr<Painter> painter;   // set: the desktop theme draws this skin (ThemeSkin)
 };
 
 struct Entry { std::string name, path; std::vector<std::string> variations; };
@@ -107,6 +125,20 @@ std::vector<Entry> Available();
 // options: "NAME=1,NAME2=0" overriding the skin's defaults; variation: its label, or empty.
 bool Load(const std::string& path, bool twoColumns, const std::string& variation, const std::string& options,
           Skin& out, std::string& err);
+
+// The skin named "Theme": the classic menus drawn by the active desktop theme. options as for
+// Load (CAPTION, SMALL_ICONS); k: the display scale.
+void ThemeSkin(bool twoColumns, const std::string& options, std::shared_ptr<Painter> painter, double k, Skin& out);
+
+// The skin (and variation) that goes with a desktop theme when the user hasn't picked one:
+// Luna and XP's Luna styles → "Windows XP Luna" (Olive, Silver), Vista and 7 → "Windows Aero",
+// Vista Basic → "Windows Basic", Longhorn → "Smoked Glass", 8 to 11 → "Windows 8", and
+// "Theme" for everything else (GTK themes, Royale, Zune, the classic RetroBar styles...).
+std::string MatchSkin(const XpTheme::Theme& t, std::string& variation);
+
+// The skin to use now, from settings.ini: StartMenuSkin= names one, or is "auto" (or unset)
+// to follow the desktop theme through MatchSkin; then the variation comes from the match too.
+void Chosen(const XpTheme::Theme& t, std::string& name, std::string& variation, bool& automatic);
 
 // ---- layout and painting ---------------------------------------------------------------------
 
@@ -130,7 +162,7 @@ MainLayout LayoutMain(const Skin& s, const std::vector<ItemSpec>& items, int cap
 // Sub-menu: sizes and places its items.
 void LayoutSub(const Skin& s, const std::vector<ItemSpec>& items, double k, int& w, int& h, std::vector<IRect>& rects);
 
-void PaintMainBackground(const Surface& s, const Skin& sk, const MainLayout& L, double k);
+void PaintMainBackground(const Surface& s, const Skin& sk, const MainLayout& L, double k, const std::string& caption = "");
 void PaintSubBackground(const Surface& s, const Skin& sk, IRect r, double k);
 // An item's selection and its sub-menu arrow; returns the box for its icon and text.
 void PaintItem(const Surface& s, const Skin& sk, Kind kind, IRect r, bool selected, bool disabled, bool submenu, double k);

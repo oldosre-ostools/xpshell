@@ -7,6 +7,7 @@
 // the theme's window-border art through FauxDWM's engines (common/theme.h).
 // A Windows visual style (.msstyles) is drawn from its own art instead (common/msskin.h).
 #pragma once
+#include "../common/openshell.h"
 #include "../common/theme.h"
 #include "xp.h"
 
@@ -59,6 +60,10 @@ void MenuScroll(cairo_t* cr, const Rect& r, bool up, bool enabled, bool hot);
 // Tooltip
 void Tooltip(cairo_t* cr, const Rect& r);
 void TooltipText(cairo_t* cr, const Rect& r, const std::string& text);
+
+// The classic Start menu's "Theme" skin: the menu parts above, painted for Open-Shell's layout.
+std::shared_ptr<Os::Painter> MenuPainter();
+void MenuTextSize(const std::string& text, bool bold, int& w, int& h);   // in the theme's menu font
 
 // Dialogs (Turn Off / Log Off box, Run)
 void DialogBackground(cairo_t* cr, const Rect& r);

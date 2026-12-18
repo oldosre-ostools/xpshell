@@ -583,19 +583,21 @@ std::shared_ptr<const Os::Skin> CurrentSkin()
     static std::shared_ptr<const Os::Skin> cached;
     static std::string key;
     bool two = Style() == "Classic2";
-    std::string name = XpTheme::Setting("StartMenuSkin", "Classic Skin");
-    std::string var = XpTheme::Setting("StartMenuSkinVariation");
+    const XpTheme::Theme& theme = Skin::Theme();
+    std::string name, var;
+    bool automatic;
+    Os::Chosen(theme, name, var, automatic);
     std::string opts = XpTheme::Setting("StartMenuSkinOptions", "CAPTION=1");
-    std::string k = name + "|" + var + "|" + opts + "|" + (two ? "2" : "1") + "|" + std::to_string(g_dpi);
+    std::string k = name + "|" + var + "|" + opts + "|" + (two ? "2" : "1") + "|" + std::to_string(g_dpi) + "|" +
+                    theme.name + "|" + theme.dir;
     if (cached && k == key) return cached;
-    auto all = Os::Available();
-    const Os::Entry* e = nullptr;
-    for (auto& x : all) if (x.name == name) e = &x;
-    if (!e) for (auto& x : all) if (x.name == "Classic Skin") e = &x;
-    if (!e && !all.empty()) e = &all[0];
     auto sk = std::make_shared<Os::Skin>();
+    const Os::Entry* e = nullptr;
+    auto all = name == "Theme" ? std::vector<Os::Entry>() : Os::Available();
+    for (auto& x : all) if (x.name == name) e = &x;
     std::string err;
-    if (!e || !Os::Load(e->path, two, var, opts, *sk, err)) sk->twoColumns = two;
+    if (!e || !Os::Load(e->path, two, var, opts, *sk, err))
+        Os::ThemeSkin(two, opts, Skin::MenuPainter(), g_dpi / 96.0, *sk);   // the desktop theme draws it
     cached = sk;
     key = k;
     return cached;
@@ -872,17 +874,26 @@ std::vector<Menus::Item> StyleItems()
         v.push_back(m);
     }
     v.push_back(MSep());
-    std::string cur = XpTheme::Setting("StartMenuSkin", "Classic Skin");
+    std::string cur, curVar;
+    bool automatic;
+    Os::Chosen(Skin::Theme(), cur, curVar, automatic);
     auto all = Os::Available();
     Menus::Item skins;
     skins.text = L"Classic Skin";
     skins.disabled = style == "XP";
-    skins.submenu = [all, cur] {
+    skins.submenu = [all, cur, automatic] {
         std::vector<Menus::Item> v;
+        Menus::Item m = MItem(L"Match Desktop Theme", [] { XpTheme::SetSetting("StartMenuSkin", "auto"); XpTheme::SetSetting("StartMenuSkinVariation", ""); });
+        m.check = automatic ? 2 : 0;
+        v.push_back(m);
+        m = MItem(L"Desktop Theme", [] { XpTheme::SetSetting("StartMenuSkin", "Theme"); XpTheme::SetSetting("StartMenuSkinVariation", ""); });
+        m.check = !automatic && cur == "Theme" ? 2 : 0;
+        v.push_back(m);
+        v.push_back(MSep());
         for (auto& e : all) {
             std::string n = e.name;
             Menus::Item m = MItem(W(n), [n] { XpTheme::SetSetting("StartMenuSkin", n); XpTheme::SetSetting("StartMenuSkinVariation", ""); });
-            m.check = n == cur ? 2 : 0;
+            m.check = !automatic && n == cur ? 2 : 0;
             v.push_back(m);
         }
         return v;
@@ -892,14 +903,18 @@ std::vector<Menus::Item> StyleItems()
     for (auto& e : all) {
         if (e.name != cur || e.variations.empty()) continue;
         std::vector<std::string> vars = e.variations;
-        std::string cv = XpTheme::Setting("StartMenuSkinVariation");
+        std::string cv = curVar, skinName = cur;
         Menus::Item vm;
         vm.text = L"Variation";
-        vm.submenu = [vars, cv] {
+        vm.submenu = [vars, cv, skinName] {
             std::vector<Menus::Item> v;
             for (size_t i = 0; i < vars.size(); ++i) {
                 std::string n = i == 0 ? "" : vars[i];
-                Menus::Item m = MItem(W(vars[i]), [n] { XpTheme::SetSetting("StartMenuSkinVariation", n); });
+                // picking a variation pins the skin it belongs to
+                Menus::Item m = MItem(W(vars[i]), [n, skinName] {
+                    XpTheme::SetSetting("StartMenuSkin", skinName);
+                    XpTheme::SetSetting("StartMenuSkinVariation", n);
+                });
                 m.check = (cv == vars[i] || (cv.empty() && i == 0)) ? 2 : 0;
                 v.push_back(m);
             }

@@ -527,7 +527,11 @@ void MenuItem(const Surface& s, IRect r, bool hot, bool disabled)
 Text MenuText(bool hot, bool disabled)
 {
     if (disabled) return Make(g_fam == Glass ? Rgb(109, 109, 109) : P.shadow);
-    if (hot && (g_fam == Classic || g_fam == Xp)) return Make(P.selText);
+    if (hot && (g_fam == Classic || g_fam == Xp)) {
+        // a light selection (Zune's grey, say) needs dark text
+        int lum = (P.sel.r * 299 + P.sel.g * 587 + P.sel.b * 114) / 1000;
+        return Make(lum > 150 ? Rgb(0, 0, 0) : P.selText);
+    }
     return Make(g_fam == Classic ? P.fg : Rgb(0, 0, 0));
 }
 

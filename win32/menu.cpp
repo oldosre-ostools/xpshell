@@ -87,6 +87,20 @@ void OsText(HDC dc, const std::wstring& text, IRect r, const Os::Font& f, RGBA c
     SelectObject(dc, of);
 }
 
+// Text in the theme's UI font, as ordinary menus measure it.
+void ThemeMeasure(const std::wstring& text, bool bold, int& w, int& h)
+{
+    HDC dc = GetDC(nullptr);
+    HGDIOBJ of = SelectObject(dc, bold ? Theme::UiBold() : Theme::Ui());
+    SIZE sz{};
+    std::wstring t = text.empty() ? L" " : text;
+    GetTextExtentPoint32W(dc, t.c_str(), (int)t.size(), &sz);
+    SelectObject(dc, of);
+    ReleaseDC(nullptr, dc);
+    w = text.empty() ? 0 : sz.cx + S(4);
+    h = std::max<int>(sz.cy, S(15));
+}
+
 // The caption: bottom to top, along the strip.
 void OsCaption(HDC dc, const std::wstring& text, IRect r, const Os::Font& f, RGBA c)
 {
@@ -228,15 +242,20 @@ void Menu::Measure(int& width, int& height)
         sp.separator = items[i].separator;
         sp.submenu = (bool)items[i].submenu;
         sp.column = items[i].column;
-        Os::Font f = os->items[KindOf(i)].font;
-        if (items[i].bold) f.bold = true;
-        OsMeasure(items[i].text, f, sp.textW, sp.textH);
+        if (os->painter) {
+            ThemeMeasure(items[i].text, items[i].bold, sp.textW, sp.textH);
+        } else {
+            Os::Font f = os->items[KindOf(i)].font;
+            if (items[i].bold) f.bold = true;
+            OsMeasure(items[i].text, f, sp.textW, sp.textH);
+        }
         specs.push_back(sp);
     }
     rects.clear();
     if (osMain) {
         int cw = 0, ch = 0;
-        OsMeasure(caption, os->captionFont, cw, ch);
+        if (os->painter) ThemeMeasure(caption, true, cw, ch);
+        else OsMeasure(caption, os->captionFont, cw, ch);
         L = Os::LayoutMain(*os, specs, cw, ch, k);
         width = L.w;
         height = L.h;
@@ -272,7 +291,12 @@ void Menu::PaintSkinned(HDC wdc)
     Image im;
     im.alloc(w, h);
     Surface s = surfaceOf(im);
-    if (osMain) Os::PaintMainBackground(s, *os, L, k);
+    if (osMain) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, caption.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        std::string cap(n > 0 ? n - 1 : 0, 0);
+        if (n > 1) WideCharToMultiByte(CP_UTF8, 0, caption.c_str(), -1, &cap[0], n, nullptr, nullptr);
+        Os::PaintMainBackground(s, *os, L, k, cap);
+    }
     else Os::PaintSubBackground(s, *os, IRect{ 0, 0, w, h }, k);
     Surface view = s;
     view.clip = IRect{ 0, ViewTop(), w, h - ViewTop() };
@@ -341,6 +365,15 @@ void Menu::PaintSkinned(HDC wdc)
         const Os::ItemSkin& is = os->items[kind];
         if (items[i].submenu)
             text.r = std::min(text.r, (int)r.right - (int)std::lround((is.arrowPad[0] + is.arrowPad[1] + is.arrowW) * k));
+        if (os->painter) {
+            // the desktop theme's menu font, as in ordinary menus
+            HGDIOBJ of = SelectObject(dc, items[i].bold ? Theme::UiBold() : Theme::Ui());
+            SetTextColor(dc, RGB(fg.r, fg.g, fg.b));
+            RECT tr{ text.l, text.t, text.r, text.b };
+            DrawTextW(dc, items[i].text.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(dc, of);
+            continue;
+        }
         Os::Font f = is.font;
         if (items[i].bold) f.bold = true;
         OsText(dc, items[i].text, text, f, fg);
@@ -348,7 +381,7 @@ void Menu::PaintSkinned(HDC wdc)
     SelectClipRgn(dc, nullptr);
     DeleteObject(clip);
     if (osMain) {
-        OsCaption(dc, caption, L.captionText, os->captionFont, os->captionColor);
+        if (!os->painter) OsCaption(dc, caption, L.captionText, os->captionFont, os->captionColor);
         if (!L.userImage.empty()) {
             HICON pic = Platform::LoadShellIcon(1029, L.userImage.w());   // shell32's user picture
             if (pic) { DrawIconEx(dc, L.userImage.l, L.userImage.t, pic, L.userImage.w(), L.userImage.w(), 0, nullptr, DI_NORMAL); DestroyIcon(pic); }

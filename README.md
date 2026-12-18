@@ -240,9 +240,27 @@ Start Menu**:
 - **Classic with Two Columns**: pinned programs and Programs on the left; folders, Recent Items,
   Settings and the commands on the right.
 
-Then **Classic Skin** picks the skin, **Variation** its colour set (Luna's Olive and Silver,
-for example), and four of the skins' options can be switched: caption, user picture, user name
-and small icons.
+Then **Classic Skin** picks the skin:
+
+- **Match Desktop Theme** (the default) picks the skin that goes with the desktop theme:
+
+  | Desktop theme | Start menu skin |
+  |---|---|
+  | Luna; XP's `luna.msstyles`; RetroBar's XP Blue, Olive Green, Silver | Windows XP Luna (Default, Olive, Silver) |
+  | Vista and 7 `.msstyles`; RetroBar's Vista Aero | Windows Aero |
+  | RetroBar's Vista Basic | Windows Basic |
+  | RetroBar's Longhorn Aero | Smoked Glass |
+  | Windows 8, 10 and 11 `.msstyles` | Windows 8 |
+  | anything else: GTK themes, other XP styles (Royale, Zune...), the classic RetroBar styles | Desktop Theme |
+
+- **Desktop Theme** draws the classic menus with the active theme itself: its menu
+  background, frame, selection, separators and text colours, and for the caption its own title
+  bar turned on its side, as Windows 98 and 2000 did. Chicago95 or RetroBar's Windows 95-98
+  give a Windows 9x menu, Clearlooks a Clearlooks one, and so on. It follows theme changes.
+- Or any Open-Shell skin. A skin you pick (or a variation you pick) stays, whatever the theme.
+
+**Variation** picks a skin's colour set (Luna's Olive and Silver, for example), and four of
+the skins' options can be switched: caption, user picture, user name and small icons.
 
 `common/openshell.cpp` reads Open-Shell's skin descriptions the way its SkinManager does:
 conditional sections (`[TWO_COLUMNS AND NOT SMALL_ICONS]`), the skin's OPTIONs, variations,
@@ -314,7 +332,7 @@ installed themes. If none can be found, it uses a built-in arrow, so there is al
 | | Windows / Wine | Linux |
 |---|---|---|
 | Theme | `Theme=` in `%APPDATA%\xpshell\settings.ini` | `Theme=` in `~/.config/xpshell/settings.ini` |
-| Start menu | `StartMenuStyle=XP\|Classic\|Classic2`, `StartMenuSkin=`, `StartMenuSkinVariation=`, `StartMenuSkinOptions=CAPTION=1,SMALL_ICONS=0` in the same file | the same keys |
+| Start menu | `StartMenuStyle=XP\|Classic\|Classic2`, `StartMenuSkin=auto\|Theme\|<skin name>`, `StartMenuSkinVariation=`, `StartMenuSkinOptions=CAPTION=1,SMALL_ICONS=0` in the same file | the same keys |
 | Pinned programs, top left of Start | Shortcuts in `%APPDATA%\xpshell\Pinned` | `.desktop` files in `~/.config/xpshell/pinned/` |
 | Wallpaper | Windows' own wallpaper, position and desktop colour | `Wallpaper=` (a picture, `none` or `auto`), `WallpaperStyle=fill\|fit\|stretch\|center\|tile\|span`, `WallpaperColor=#RRGGBB` |
 | Scaling | System DPI | `Xft.dpi`, or `XPSHELL_SCALE=1.5` |

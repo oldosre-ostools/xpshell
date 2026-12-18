@@ -466,6 +466,40 @@ int TextWidth(const std::string& text)
     return w;
 }
 
+// Menu text in the theme's menu font: width and height (for the classic Start menu's layout).
+void MenuTextSize(const std::string& text, bool bold, int& w, int& h)
+{
+    static cairo_surface_t* sc = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    cairo_t* cr = cairo_create(sc);
+    if (!Gtk()) {
+        w = Draw::TextWidth(cr, text, S(11), bold);
+        h = S(15);
+        cairo_destroy(cr);
+        return;
+    }
+    if (g_mss) {
+        w = MTextWidth(MsSkin::UiFont(), text, bold);
+        h = S(15);
+        cairo_destroy(cr);
+        return;
+    }
+    PangoFontDescription* fd = nullptr;
+    gtk_style_context_get(Ctx(pMenuLabel, Normal), GTK_STATE_FLAG_NORMAL, GTK_STYLE_PROPERTY_FONT, &fd, nullptr);
+    PangoLayout* l = pango_cairo_create_layout(cr);
+    pango_cairo_context_set_resolution(pango_layout_get_context(l), 96.0 * g_scale);
+    pango_layout_context_changed(l);
+    if (fd) {
+        if (bold) pango_font_description_set_weight(fd, PANGO_WEIGHT_BOLD);
+        pango_layout_set_font_description(l, fd);
+        pango_font_description_free(fd);
+    }
+    pango_layout_set_text(l, text.empty() ? " " : text.c_str(), -1);
+    pango_layout_get_pixel_size(l, &w, &h);
+    if (text.empty()) w = 0;
+    g_object_unref(l);
+    cairo_destroy(cr);
+}
+
 // ---- taskbar --------------------------------------------------------------------
 
 void Bar(cairo_t* cr, const Rect& r)
@@ -842,5 +876,91 @@ void Entry(cairo_t* cr, const Rect& r)
     if (g_mss) { Paint(cr, r, [](const Surface& s, IRect b) { MsSkin::Entry(s, b); }); return; }
     Chain(cr, pEntry, 1, r, Normal);
 }
+
+// ---- the classic Start menu in the desktop theme ---------------------------------------------
+
+namespace {
+
+// Cairo on an Os surface (the menu's premultiplied ARGB image), limited to `r`.
+template <class F> void OnSurface(const Surface& s, IRect r, F f)
+{
+    IRect c = isect(s.clip, r);
+    if (c.empty()) return;
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)s.at(c.l, c.t), CAIRO_FORMAT_ARGB32,
+                                                              c.w(), c.h(), s.stride * 4);
+    cairo_t* cr = cairo_create(cs);
+    cairo_translate(cr, -c.l, -c.t);
+    f(cr);
+    cairo_destroy(cr);
+    cairo_surface_flush(cs);
+    cairo_surface_destroy(cs);
+}
+
+Rect RR(IRect r) { return Rect{ r.l, r.t, r.w(), r.h() }; }
+
+struct ThemePainter : Os::Painter {
+    void Background(const Surface& s, IRect r) override
+    {
+        OnSurface(s, r, [&](cairo_t* cr) {
+            if (Gtk()) { MenuBackground(cr, RR(r)); return; }
+            Draw::Fill(cr, RR(r), C(0xFFFFFF));   // Luna: white with XP's grey menu border
+            cairo_set_source_rgb(cr, 0xAC / 255.0, 0xA8 / 255.0, 0x99 / 255.0);
+            cairo_set_line_width(cr, 1);
+            cairo_rectangle(cr, r.l + 0.5, r.t + 0.5, r.w() - 1, r.h() - 1);
+            cairo_stroke(cr);
+        });
+    }
+
+    // The theme's title bar turned on its side, title running bottom to top: the
+    // Windows 9x / 2000 banner, in whatever the desktop theme's windows look like.
+    void Caption(const Surface& s, IRect strip, const std::string& text) override
+    {
+        OnSurface(s, strip, [&](cairo_t* cr) {
+            cairo_rectangle(cr, strip.l, strip.t, strip.w(), strip.h());
+            cairo_clip(cr);
+            cairo_translate(cr, strip.l, strip.b);
+            cairo_rotate(cr, -M_PI / 2);
+            Rect bar{ 0, 0, strip.h(), strip.w() };   // along the strip, then across it
+            if (Gtk()) { DialogTitle(cr, bar, text); return; }
+            cairo_pattern_t* g = cairo_pattern_create_linear(0, 0, 0, bar.h);
+            cairo_pattern_add_color_stop_rgb(g, 0.0, 0x3D / 255.0, 0x95 / 255.0, 0xFF / 255.0);
+            cairo_pattern_add_color_stop_rgb(g, 0.35, 0x00 / 255.0, 0x58 / 255.0, 0xEE / 255.0);
+            cairo_pattern_add_color_stop_rgb(g, 1.0, 0x00 / 255.0, 0x46 / 255.0, 0xC8 / 255.0);
+            cairo_set_source(cr, g);
+            cairo_paint(cr);
+            cairo_pattern_destroy(g);
+            Draw::Text(cr, text, Rect{ S(8), 0, bar.w - S(16), bar.h }, S(13), C(0xFFFFFF), Draw::Left, true);
+        });
+    }
+
+    void Selection(const Surface& s, IRect r, bool disabled) override
+    {
+        OnSurface(s, r, [&](cairo_t* cr) {
+            if (Gtk()) MenuItem(cr, RR(r), true, disabled);
+            else if (!disabled) Draw::Fill(cr, RR(r), C(0x316AC5));
+        });
+    }
+
+    void Separator(const Surface& s, IRect r) override
+    {
+        OnSurface(s, r, [&](cairo_t* cr) {
+            if (Gtk()) MenuSeparator(cr, RR(r));
+            else Draw::HLine(cr, r.l + S(2), r.r - S(2), r.t + r.h() / 2, C(0xC5C2B8));
+        });
+    }
+
+    RGBA Text(bool hot, bool disabled) override
+    {
+        Rgb c = Gtk() ? MenuText(hot, disabled) : disabled ? C(0xA0A0A0) : hot ? C(0xFFFFFF) : C(0x000000);
+        return RGBA{ (uint8_t)std::lround(c.r * 255), (uint8_t)std::lround(c.g * 255), (uint8_t)std::lround(c.b * 255), 255 };
+    }
+
+    int Inset() override { return Gtk() ? MenuInset() : S(3); }
+    int CaptionWidth() override { return Gtk() ? DialogTitleHeight() : S(26); }
+};
+
+} // namespace
+
+std::shared_ptr<Os::Painter> MenuPainter() { return std::make_shared<ThemePainter>(); }
 
 } // namespace Skin

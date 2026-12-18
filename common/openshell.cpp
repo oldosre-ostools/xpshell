@@ -635,6 +635,91 @@ bool Load(const std::string& path, bool twoColumns, const std::string& variation
     return true;
 }
 
+// ---- the desktop theme as a skin ------------------------------------------------------------
+
+void ThemeSkin(bool twoColumns, const std::string& options, std::shared_ptr<Painter> painter, double k, Skin& out)
+{
+    auto opt = [&](const std::string& name, bool def) {
+        size_t p = ("," + options).find("," + name + "=");
+        return p == std::string::npos ? def : options.compare(p + name.size() + 1, 1, "1") == 0;
+    };
+    Skin s;
+    s.name = "Theme";
+    s.twoColumns = twoColumns;
+    s.painter = painter;
+    int in = (int)std::lround(painter->Inset() / k);
+    bool caption = opt("CAPTION", true);
+    s.mainX[1] = caption ? 1 : 0;
+    s.mainIcon = opt("SMALL_ICONS", false) ? 1 : 2;   // Windows' classic menu: large icons on the main menu
+    s.main2Icon = twoColumns ? 1 : s.mainIcon;
+    int pad[4] = { caption ? 0 : in, in, in, in };
+    memcpy(s.mainPad, pad, sizeof pad);
+    int pad2[4] = { 0, in, in, in };
+    memcpy(s.main2Pad, pad2, sizeof pad2);
+    int sp[4] = { in, in, in, in };
+    memcpy(s.subPad, sp, sizeof sp);
+    s.subOffset = -in;   // sub-menus overlap the frame, as Windows' do
+    for (int i = 0; i < KIND_COUNT; ++i) {
+        ItemSkin& it = s.items[i];
+        int tp[4] = { 2, 2, 12, 2 };
+        if (i == MAIN && s.mainIcon == 2) { tp[1] = 4; tp[3] = 4; }
+        memcpy(it.textPad, tp, sizeof tp);
+        int ip[4] = { 3, 2, 3, 2 };
+        if ((i == MAIN && s.mainIcon == 2)) { ip[0] = 6; ip[2] = 8; ip[1] = 3; ip[3] = 3; }
+        memcpy(it.iconPad, ip, sizeof ip);
+        it.arrowW = 4;
+        it.arrowH = 7;
+        it.arrowPad[0] = 6;
+        it.arrowPad[1] = 8;
+        it.sepH = 8;
+    }
+    out = std::move(s);
+}
+
+std::string MatchSkin(const XpTheme::Theme& t, std::string& variation)
+{
+    variation.clear();
+    std::string skin = "Theme";
+    if (t.Luna()) {
+        skin = "Windows XP Luna";
+    } else if (t.retro) {
+        std::string n = t.retro->name, f = t.retro->family;
+        if (n == "Windows XP Blue") skin = "Windows XP Luna";
+        else if (n == "Windows XP Olive Green") skin = "Windows XP Luna", variation = "Olive";
+        else if (n == "Windows XP Silver") skin = "Windows XP Luna", variation = "Silver";
+        else if (n == "Windows Vista Basic") skin = "Windows Basic";
+        else if (f == "vista") skin = "Windows Aero";
+        else if (f == "longhorn") skin = "Smoked Glass";
+    } else if (t.mss) {
+        std::string file = lower(baseName(t.mss->file));
+        if (t.mss->gen == Mss::Gen::XP) {
+            if (file == "luna.msstyles") {
+                std::string sc = lower(t.mss->scheme);
+                skin = "Windows XP Luna";
+                if (sc == "homestead") variation = "Olive";
+                else if (sc == "metallic") variation = "Silver";
+            }
+        } else if (t.mss->gen == Mss::Gen::Ten) {
+            skin = "Windows 8";
+        } else {
+            skin = "Windows Aero";
+        }
+    }
+    if (skin != "Theme") {
+        auto all = Available();
+        if (std::none_of(all.begin(), all.end(), [&](const Entry& e) { return e.name == skin; })) { skin = "Theme"; variation.clear(); }
+    }
+    return skin;
+}
+
+void Chosen(const XpTheme::Theme& t, std::string& name, std::string& variation, bool& automatic)
+{
+    name = XpTheme::Setting("StartMenuSkin", "auto");
+    variation = XpTheme::Setting("StartMenuSkinVariation");
+    automatic = name == "auto";
+    if (automatic) name = MatchSkin(t, variation);
+}
+
 // ---- layout ----------------------------------------------------------------------------------
 
 namespace {
@@ -689,7 +774,12 @@ MainLayout LayoutMain(const Skin& sk, const std::vector<ItemSpec>& items, int ca
     MainLayout L;
     bool caption = sk.mainX[1] > 0 && captionTextW > 0;
     int strip = 0, along = 0;
-    if (caption) {
+    if (caption && sk.painter) {
+        // the theme's title bar, inside the menu frame
+        int in = sk.painter->Inset();
+        strip = in + sk.painter->CaptionWidth();
+        along = captionTextW + K(24, k) + 2 * in;
+    } else if (caption) {
         strip = captionTextH + K(sk.captionPad[0] + sk.captionPad[2], k);   // OpenShell: left/right across the strip
         along = captionTextW + K(sk.captionPad[1] + sk.captionPad[3], k);
         strip = std::max(strip, K(sk.mainX[0] + sk.mainX[2], k));
@@ -725,7 +815,10 @@ MainLayout LayoutMain(const Skin& sk, const std::vector<ItemSpec>& items, int ca
         L.items.push_back(IRect{ L.content[c].l, y[c], L.content[c].r, y[c] + rh });
         y[c] += rh;
     }
-    if (caption) {
+    if (caption && sk.painter) {
+        int in = sk.painter->Inset();
+        L.captionText = IRect{ in, in, strip, L.h - in };
+    } else if (caption) {
         L.captionText = IRect{ K(sk.captionPad[0], k), K(sk.captionPad[1], k), strip - K(sk.captionPad[2], k),
                                L.h - K(sk.captionPad[3], k) };
     }
@@ -776,9 +869,22 @@ void LayoutSub(const Skin& sk, const std::vector<ItemSpec>& items, double k, int
 
 // ---- painting ---------------------------------------------------------------------------------
 
-void PaintMainBackground(const Surface& s, const Skin& sk, const MainLayout& L, double k)
+void PaintMainBackground(const Surface& s, const Skin& sk, const MainLayout& L, double k, const std::string& caption)
 {
     IRect all{ 0, 0, L.w, L.h };
+    if (sk.painter) {
+        sk.painter->Background(s, all);
+        if (!L.captionText.empty()) sk.painter->Caption(s, L.captionText, caption);
+        if (sk.twoColumns) {
+            // a faint line between the columns, in the theme's disabled-text colour
+            int x = L.content[0].r + (L.content[1].l - L.content[0].r) / 2;
+            RGBA c = sk.painter->Text(false, true);
+            c.a = 120;
+            ::fill(s, IRect{ x, std::min(L.content[0].t, L.content[1].t) + K(2, k), x + std::max(1, K(1, k)),
+                             std::max(L.content[0].b, L.content[1].b) - K(2, k) }, premul(c));
+        }
+        return;
+    }
     const Image* im = sk.Bitmap(sk.mainBitmap.bitmap);
     if (sk.mainOpacity == SOLID || !im) ::fill(s, all, sk.mainBitmap.isColor ? sk.mainBitmap.color : sk.mainBg);
     if (im) {
@@ -811,6 +917,7 @@ void PaintMainBackground(const Surface& s, const Skin& sk, const MainLayout& L, 
 
 void PaintSubBackground(const Surface& s, const Skin& sk, IRect r, double k)
 {
+    if (sk.painter) { sk.painter->Background(s, r); return; }
     const Image* im = sk.Bitmap(sk.subBitmap.bitmap);
     if (sk.subOpacity == SOLID || !im) ::fill(s, r, sk.subBitmap.isColor ? sk.subBitmap.color : sk.subBg);
     if (im) Sliced(s, *im, 0, 0, sk.subX + 3, sk.subY, r, k);
@@ -847,6 +954,7 @@ void ItemParts(const Skin& sk, Kind kind, IRect r, bool hasIcon, double k, IRect
 
 RGBA TextColor(const Skin& sk, Kind kind, bool selected, bool disabled)
 {
+    if (sk.painter) return sk.painter->Text(selected && !disabled, disabled);
     return sk.items[kind].text[(disabled ? 2 : 0) + (selected ? 1 : 0)];
 }
 
@@ -863,7 +971,9 @@ int MenuInset(const Skin& sk, bool main, double k) { return K(main ? sk.mainPad[
 void PaintItem(const Surface& s, const Skin& sk, Kind kind, IRect r, bool selected, bool disabled, bool submenu, double k)
 {
     const ItemSkin& it = sk.items[kind];
-    if (selected) {
+    if (selected && sk.painter) {
+        sk.painter->Selection(s, r, disabled);
+    } else if (selected) {
         if (const Image* sel = sk.Bitmap(it.selection.bitmap)) {
             int x3[3] = { it.selX[0], it.selX[1], it.selX[2] }, y3[3] = { it.selY[0], it.selY[1], it.selY[2] };
             Sliced(s, *sel, 0, 0, x3, y3, r, k);
@@ -882,6 +992,7 @@ void PaintItem(const Surface& s, const Skin& sk, Kind kind, IRect r, bool select
     // the classic solid triangle
     RGBA c = it.arrowColor[selected ? 1 : 0];
     if (disabled) c = it.text[selected ? 3 : 2];
+    if (sk.painter) c = sk.painter->Text(selected && !disabled, disabled);
     int n = std::max(3, K(4, k));
     int cy = r.t + r.h() / 2;
     for (int i = 0; i < n; ++i) ::fill(s, IRect{ ax + i, cy - (n - 1 - i), ax + i + 1, cy + (n - 1 - i) + 1 }, c);
@@ -889,6 +1000,7 @@ void PaintItem(const Surface& s, const Skin& sk, Kind kind, IRect r, bool select
 
 void PaintSeparator(const Surface& s, const Skin& sk, Kind kind, IRect r, double k)
 {
+    if (sk.painter) { sk.painter->Separator(s, r); return; }
     const ItemSkin& it = sk.items[kind];
     if (const Image* sp = sk.Bitmap(it.separator.bitmap)) {
         int y3[3] = { 0, sp->h, 0 };

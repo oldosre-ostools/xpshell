@@ -6,6 +6,7 @@
 // flat ones), and the theme's window-border engine draws title-bar areas. A Windows
 // visual style (.msstyles of XP, Vista, 7 or 8-11) is drawn from its own art (common/msskin.h).
 #pragma once
+#include "../common/openshell.h"
 #include "../common/theme.h"
 #include "shell.h"
 
@@ -44,6 +45,9 @@ void PanelFooter(HDC dc, const RECT& r);                // the strip with Log Of
 bool PanelAllPrograms(HDC dc, const RECT& r, bool hot, const std::wstring& text);   // false: draw it yourself
 void PanelFooterButton(HDC dc, const RECT& r, bool hot);
 COLORREF PanelFooterText();
+
+// The classic Start menu's "Theme" skin: the menu parts below, painted for Open-Shell's layout.
+std::shared_ptr<Os::Painter> MenuPainter();
 
 // Menus
 void MenuBackground(HDC dc, const RECT& r);
