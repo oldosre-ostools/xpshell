@@ -765,7 +765,7 @@ void ShowCustomizeMenu(POINT screen)
         map.push_back(i);
     }
     SetForegroundWindow(g_tb);
-    UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, screen.x, screen.y, g_tb, nullptr);
+    UINT cmd = Taskbar::TrackMenu(m, screen);
     PostMessageW(g_tb, WM_NULL, 0, 0);
     DestroyMenu(m);
     if (cmd == ID_AUTOTRAY) SetAutoTray(!autoTray);

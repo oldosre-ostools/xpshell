@@ -372,9 +372,37 @@ Windows 98's taskbar toolbars: right-click the taskbar, **Toolbars**:
 - **New Toolbar...:** any folder.
 
 Each toolbar's right-click menu has **Show Text**, **Show Title**, **Open Folder** and **Close
-Toolbar**. Buttons that do not fit go behind a » chevron. With the taskbar unlocked, drag the
-grip after a toolbar to make it wider or narrower. Toolbars follow changes to their folders.
-They are kept as `Toolbars=` in settings.ini.
+Toolbar**. Buttons that do not fit go behind a » chevron. A folder inside a toolbar opens as a
+menu of its contents, with sub-folders as cascading sub-menus, like the Start menu (also from
+the chevron and from floating toolbars). Toolbars follow changes to their folders. They are
+kept as `Toolbars=` in settings.ini.
+
+The taskbar's right-click menus open clear of the taskbar (moved up, or beside it on a side
+edge), so the bar never covers part of them.
+
+With the taskbar unlocked:
+
+- **Move a toolbar:** drag it by its grip (or its title). It changes places with the toolbar it
+  is dragged past. Dragging it over the far side of the task buttons snaps it next to the
+  clock and tray, as on Windows; dragging it back over the near side returns it beside Start.
+- **Resize a toolbar:** drag its far end.
+- **Float a toolbar:** drag it well away from the taskbar and let go. It gets a small window of
+  its own, always on top, that remembers where it was and how big. Moving that window back
+  over the taskbar docks the toolbar again (or use **Dock to Taskbar** in its menu); closing it
+  closes the toolbar.
+
+**Dropping files** on a toolbar, docked or floating:
+
+| Toolbar | Windows / Wine | Linux |
+|---|---|---|
+| Quick Launch | a shortcut (`.lnk`; a dropped shortcut is copied) | a program's `.desktop` file is copied; an executable gets a launcher; anything else a symbolic link |
+| Links | a shortcut | a bookmark for each folder |
+| Desktop, other folders | a copy, through Windows' own copy (progress, questions, undo) | a copy (`cp -rn`: nothing is overwritten) |
+
+Nothing is moved away from where it was. On Linux the bar and floating toolbars take XDND drops
+from file managers and other programs, and the toolbar under the pointer is outlined while
+files are dragged over it. Under Wine, drops from Linux programs come in through Wine's own XDND
+support.
 
 ## Mouse pointer (Linux)
 
@@ -392,7 +420,7 @@ installed themes. If none can be found, it uses a built-in arrow, so there is al
 | Pinned programs, top left of Start | Shortcuts in `%APPDATA%\xpshell\Pinned` | `.desktop` files in `~/.config/xpshell/pinned/` |
 | Wallpaper | Windows' own wallpaper, position and desktop colour | `Wallpaper=` (a picture, `none` or `auto`), `WallpaperStyle=fill\|fit\|stretch\|center\|tile\|span`, `WallpaperColor=#RRGGBB` |
 | Taskbar | `TaskbarEdge=`, `TaskbarRows=`, `TaskbarWidth=`, `TaskbarLocked=` | the same keys |
-| Toolbars | `Toolbars=<folder>*<flags>*<width>\|...` (folders or `:quicklaunch`, `:desktop`, `:links`; flags `t` text, `n` title) | the same key |
+| Toolbars | `Toolbars=<folder>*<flags>*<width>\|...` (folders or `:quicklaunch`, `:desktop`, `:links`; flags `t` text, `n` title, `f` floating, `r` beside the tray) | the same key |
 | Emoji | `EmojiTone=`, `EmojiRecent=` | the same keys |
 | Scaling | System DPI | `Xft.dpi`, or `XPSHELL_SCALE=1.5` |
 | Icon theme | Shell icons | `XPSHELL_ICON_THEME=<name>` |
@@ -405,7 +433,8 @@ With no wallpaper set, both builds draw the same sky-and-hill picture.
 - Multiple monitors: the taskbar sits on the primary monitor only.
 - RetroBar's show-desktop button. Vertical bars turn the theme's horizontal pictures rather
   than using a theme's own vertical parts.
-- Toolbars: the Address bar, and dragging toolbars around or dropping files onto them.
+- Toolbars: the Address bar; docking a toolbar to a screen edge of its own; reordering the
+  buttons inside a toolbar (they are sorted by name).
 - Emoji on Linux go in through XTest, which programs that ignore synthetic keys (rare) miss.
 - Open-Shell: only the Classic styles; its Windows 7 style, search box, jump lists and
   drag-and-drop editing of the menu are not there.

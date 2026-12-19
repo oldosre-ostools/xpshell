@@ -28,7 +28,7 @@ else()
   add_executable(xpshell
     linux/main.cpp linux/x11.cpp linux/draw.cpp linux/apps.cpp
     linux/menu.cpp linux/sni.cpp linux/tooltip.cpp linux/panel.cpp linux/startmenu.cpp linux/desktop.cpp linux/wallpaper.cpp linux/wallpaperdlg.cpp linux/session.cpp
-    linux/skin.cpp linux/fxplat.cpp linux/cursor.cpp linux/emoji.cpp common/emoji.cpp common/theme.cpp common/msstyles.cpp common/msskin.cpp common/rbskin.cpp common/retrobar.cpp common/openshell.cpp)
+    linux/skin.cpp linux/fxplat.cpp linux/cursor.cpp linux/emoji.cpp linux/xdnd.cpp common/emoji.cpp common/theme.cpp common/msstyles.cpp common/msskin.cpp common/rbskin.cpp common/retrobar.cpp common/openshell.cpp)
   target_link_libraries(xpshell PRIVATE PkgConfig::XPDEPS)
   if(RSVG_FOUND)
     target_link_libraries(xpshell PRIVATE PkgConfig::RSVG)

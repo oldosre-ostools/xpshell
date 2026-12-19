@@ -190,6 +190,22 @@ namespace Sni {
 }
 
 // A plain XP tooltip (pale yellow box).
+// XDND drop target (files dragged in from other programs).
+namespace Xdnd {
+    struct Target {
+        Window self = 0, source = 0;
+        bool accepting = false, waiting = false;
+        int dropX = 0, dropY = 0;                       // where the drop happened, in self's coordinates
+        std::function<bool(int x, int y)> onOver;      // true: something here takes the drop
+        std::function<bool(const std::vector<std::string>& paths, int x, int y)> onDrop;
+        std::function<void()> onLeave;
+        void Enable(Window w);                         // sets XdndAware
+        bool Handle(XEvent& ev);                       // true when ev was part of a drag and drop
+        void Reply(bool accept);
+        void Finish(bool ok);
+    };
+}
+
 namespace EmojiPicker {
     void Toggle();                       // Win+. / Win+;: the emoji panel
     bool IsOpen();

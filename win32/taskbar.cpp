@@ -115,7 +115,51 @@ struct BandButton {
     HICON icon = nullptr;        // owned
     std::function<void()> action;
     RECT rc{};
+    bool folder = false;         // a folder: clicking it opens its contents as a menu
 };
+
+// A folder's contents as a menu, sub-folders as cascading sub-menus (as Explorer's toolbars
+// and the Start menu do). Built when opened.
+std::vector<Menus::Item> FolderContents(const std::wstring& dir)
+{
+    std::vector<std::pair<std::wstring, bool>> names;
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.cFileName[0] == L'.' || (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) continue;
+            if (!lstrcmpiW(fd.cFileName, L"desktop.ini")) continue;
+            names.push_back({ fd.cFileName, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 });
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    // folders first, then files, each by name (as the Start menu sorts)
+    std::sort(names.begin(), names.end(), [](auto& a, auto& b) {
+        if (a.second != b.second) return a.second;
+        return lstrcmpiW(a.first.c_str(), b.first.c_str()) < 0;
+    });
+    std::vector<Menus::Item> v;
+    for (auto& [n, isDir] : names) {
+        Menus::Item m;
+        std::wstring full = dir + L"\\" + n;
+        m.text = n;
+        m.iconPath = full;
+        size_t dot = n.rfind(L'.');
+        if (!isDir && dot != std::wstring::npos && dot > 0) {
+            std::wstring ext = n.substr(dot);
+            for (auto& c : ext) c = towlower(c);
+            if (ext == L".lnk" || ext == L".url" || ext == L".pif" || ext == L".exe" || ext == L".scf") m.text = n.substr(0, dot);
+        }
+        if (isDir) m.submenu = [full] { return FolderContents(full); };
+        else m.action = [full] { Platform::Launch(full, L"", nullptr); };
+        v.push_back(m);
+    }
+    if (v.empty()) { Menus::Item e; e.text = L"(Empty)"; e.disabled = true; v.push_back(e); }
+    return v;
+}
+
+// A folder button's menu, dropping away from the screen edge the bar is on.
+void ShowFolderMenu(const std::wstring& dir, RECT buttonScreen);
 
 struct Band {
     Toolbars::Spec spec;
@@ -127,6 +171,8 @@ struct Band {
 
 std::vector<Band> g_bands;
 int g_hotBand = -1, g_hotItem = -1, g_dragBand = -1;
+int g_moveBand = -1;             // a toolbar being dragged by its grip
+bool g_floatHint = false;        // ... let go here, it floats
 bool g_pressedBand = false;
 RECT g_tasksGrip{};
 std::wstring g_bandSig;
@@ -167,16 +213,49 @@ void FreeBands()
     g_bands.clear();
 }
 
+void FreeBand(Band& b)
+{
+    for (auto& it : b.items) if (it.icon) DestroyIcon(it.icon);
+    b.items.clear();
+}
+
+void FillBand(Band& b);
+
+Band MakeBand(const Toolbars::Spec& sp)
+{
+    Band b;
+    b.spec = sp;
+    b.dir = BandFolder(sp.folder);
+    const char* t = Toolbars::BuiltinTitle(sp.folder);
+    b.title = t ? Wd(t) : b.dir.substr(b.dir.find_last_of(L"\\/") + 1);
+    FillBand(b);
+    return b;
+}
+
+std::wstring FolderSig(const std::wstring& dir)
+{
+    WIN32_FILE_ATTRIBUTE_DATA ad;
+    if (!GetFileAttributesExW(dir.c_str(), GetFileExInfoStandard, &ad)) return L"-;";
+    return std::to_wstring(ad.ftLastWriteTime.dwLowDateTime) + L";";
+}
+
 void LoadBands()
 {
     FreeBands();
     g_bandSig.clear();
     for (auto& sp : Toolbars::Load()) {
-        Band b;
-        b.spec = sp;
-        b.dir = BandFolder(sp.folder);
-        const char* t = Toolbars::BuiltinTitle(sp.folder);
-        b.title = t ? Wd(t) : b.dir.substr(b.dir.find_last_of(L"\\/") + 1);
+        if (sp.floating) continue;   // these have windows of their own
+        g_bands.push_back(MakeBand(sp));
+        g_bandSig += FolderSig(g_bands.back().dir);
+    }
+    // the left group first, then the right one (dragging relies on it)
+    std::stable_partition(g_bands.begin(), g_bands.end(), [](const Band& b) { return !b.spec.right; });
+}
+
+void FillBand(Band& b)
+{
+    {
+        const Toolbars::Spec& sp = b.spec;
         if (sp.folder == ":quicklaunch") {
             // XP's "Show Desktop" button comes with Quick Launch
             BandButton sd;
@@ -210,12 +289,315 @@ void LoadBands()
             if (SHGetFileInfoW(it.path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON)) it.icon = sfi.hIcon;
             std::wstring path = it.path;
             it.action = [path] { Platform::Launch(path, L"", g_tb); };
+            DWORD attr = GetFileAttributesW(path.c_str());
+            it.folder = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
             b.items.push_back(it);
         }
-        WIN32_FILE_ATTRIBUTE_DATA ad;
-        if (GetFileAttributesExW(b.dir.c_str(), GetFileExInfoStandard, &ad))
-            g_bandSig += std::to_wstring(ad.ftLastWriteTime.dwLowDateTime) + L";";
-        g_bands.push_back(std::move(b));
+    }
+}
+
+// Files dropped onto a toolbar: Quick Launch and Links get shortcuts, as Explorer makes them;
+// other toolbars get copies in their folder (Windows' own copy, with its progress and questions).
+bool DropInto(const Band& b, const std::vector<std::wstring>& files)
+{
+    if (files.empty()) return false;
+    SHCreateDirectoryExW(nullptr, b.dir.c_str(), nullptr);
+    if (Toolbars::ShortcutsOnDrop(b.spec.folder)) {
+        for (auto& f : files) {
+            std::wstring name = f.substr(f.find_last_of(L"\\/") + 1), ext;
+            size_t dot = name.rfind(L'.');
+            if (dot != std::wstring::npos) ext = name.substr(dot);
+            for (auto& c : ext) c = towlower(c);
+            if (ext == L".lnk" || ext == L".url") {   // already a shortcut: copy it
+                CopyFileW(f.c_str(), (b.dir + L"\\" + name).c_str(), TRUE);
+                continue;
+            }
+            if (dot != std::wstring::npos && dot > 0) name = name.substr(0, dot);
+            IShellLinkW* sl = nullptr;
+            if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&sl))) continue;
+            sl->SetPath(f.c_str());
+            std::wstring wd = f.substr(0, f.find_last_of(L"\\/"));
+            sl->SetWorkingDirectory(wd.c_str());
+            IPersistFile* pf = nullptr;
+            if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void**)&pf))) {
+                std::wstring lnk = b.dir + L"\\" + name + L".lnk";
+                for (int n = 2; GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES; ++n)
+                    lnk = b.dir + L"\\" + name + L" (" + std::to_wstring(n) + L").lnk";
+                pf->Save(lnk.c_str(), TRUE);
+                pf->Release();
+            }
+            sl->Release();
+        }
+        return true;
+    }
+    std::wstring from;
+    for (auto& f : files) { from += f; from.push_back(0); }
+    from.push_back(0);
+    std::wstring to = b.dir;
+    to.push_back(0);
+    SHFILEOPSTRUCTW op{};
+    op.hwnd = g_tb;
+    op.wFunc = FO_COPY;
+    op.pFrom = from.c_str();
+    op.pTo = to.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION;
+    return SHFileOperationW(&op) == 0;
+}
+
+std::vector<std::wstring> DroppedFiles(HDROP d)
+{
+    std::vector<std::wstring> v;
+    UINT n = DragQueryFileW(d, 0xFFFFFFFF, nullptr, 0);
+    for (UINT i = 0; i < n; ++i) {
+        UINT len = DragQueryFileW(d, i, nullptr, 0);
+        std::wstring f(len, 0);
+        DragQueryFileW(d, i, &f[0], len + 1);
+        v.push_back(f);
+    }
+    return v;
+}
+
+// ---- floating toolbars --------------------------------------------------------------------
+
+int TextWidth(const std::wstring& t);
+
+// A toolbar dragged off the taskbar: a small tool window of its own, as in Windows 98.
+// Moving it back over the taskbar docks it again.
+struct FloatWin {
+    HWND hwnd = nullptr;
+    Band band;
+    int hot = -1;
+    bool pressed = false, inSizeMove = false;
+    bool opening = true;          // its first moves are its own placement, not the user's
+};
+std::vector<FloatWin*> g_floats;
+void ReloadBands();
+
+FloatWin* FloatOf(HWND h)
+{
+    for (auto* f : g_floats) if (f->hwnd == h) return f;
+    return nullptr;
+}
+
+void FloatLayout(FloatWin* f)
+{
+    RECT rc;
+    GetClientRect(f->hwnd, &rc);
+    int w = rc.right, x = S(4), y = S(4), cell = S(28), rowH = S(24);
+    for (auto& it : f->band.items) {
+        int bw = f->band.spec.text ? w - S(8) : cell, bh = f->band.spec.text ? rowH : cell;
+        if (x + bw > w - S(4) && x > S(4)) { x = S(4); y += bh; }
+        it.rc = RECT{ x, y, x + bw, y + bh };
+        x += bw;
+    }
+}
+
+void FloatPaint(FloatWin* f, HDC wdc)
+{
+    RECT rc;
+    GetClientRect(f->hwnd, &rc);
+    HDC dc = CreateCompatibleDC(wdc);
+    HBITMAP bmp = CreateCompatibleBitmap(wdc, rc.right, rc.bottom);
+    HGDIOBJ ob = SelectObject(dc, bmp);
+    SetBkMode(dc, TRANSPARENT);
+    FillRect(dc, &rc, GetSysColorBrush(COLOR_BTNFACE));
+    FloatLayout(f);
+    HGDIOBJ of = SelectObject(dc, Theme::Ui());
+    for (size_t i = 0; i < f->band.items.size(); ++i) {
+        const BandButton& it = f->band.items[i];
+        RECT r = it.rc;
+        if ((int)i == f->hot) DrawEdge(dc, &r, f->pressed ? BDR_SUNKENOUTER : BDR_RAISEDINNER, BF_RECT);
+        int is = S(16), off = (int)i == f->hot && f->pressed ? 1 : 0;
+        int ix = f->band.spec.text ? r.left + S(4) : (r.left + r.right - is) / 2;
+        DrawIconEx(dc, ix + off, (r.top + r.bottom - is) / 2 + off, it.icon ? it.icon : LoadIconW(nullptr, IDI_APPLICATION), is, is, 0, nullptr, DI_NORMAL);
+        if (f->band.spec.text) {
+            RECT tr{ ix + is + S(6), r.top, r.right - S(2), r.bottom };
+            SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+            DrawTextW(dc, it.text.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+    }
+    if (f->band.items.empty()) {
+        SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+        DrawTextW(dc, L"(Empty)", -1, &rc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    }
+    SelectObject(dc, of);
+    BitBlt(wdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, ob);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+}
+
+void FloatRemember(FloatWin* f)
+{
+    if (f->opening) return;
+    RECT wr, bar;
+    GetWindowRect(f->hwnd, &wr);
+    GetWindowRect(g_tb, &bar);
+    RECT both;
+    bool overBar = IntersectRect(&both, &wr, &bar) != 0;
+    RECT cr;
+    GetClientRect(f->hwnd, &cr);
+    std::string folder = f->band.spec.folder;
+    Toolbars::Edit(folder, [&](Toolbars::Spec& sp) {
+        if (overBar) { sp.floating = false; return; }
+        sp.fx = wr.left; sp.fy = wr.top;
+        sp.fw = MulDiv(cr.right, 96, g_dpi); sp.fh = MulDiv(cr.bottom, 96, g_dpi);
+    });
+    if (overBar) ReloadBands();
+}
+
+void FloatMenu(FloatWin* f, POINT screen);
+
+LRESULT CALLBACK FloatProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    FloatWin* f = FloatOf(hwnd);
+    if (!f) return DefWindowProcW(hwnd, msg, wp, lp);
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        FloatPaint(f, dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_SIZE: InvalidateRect(hwnd, nullptr, FALSE); [[fallthrough]];
+    case WM_MOVE:
+        // remembered a moment after it settles (window managers under Wine move it without
+        // the size-move loop)
+        if (!f->inSizeMove) SetTimer(hwnd, 1, 700, nullptr);
+        return 0;
+    case WM_TIMER:
+        if (wp == 1) { KillTimer(hwnd, 1); FloatRemember(f); }
+        return 0;
+    case WM_ENTERSIZEMOVE: f->inSizeMove = true; return 0;
+    case WM_EXITSIZEMOVE: f->inSizeMove = false; KillTimer(hwnd, 1); FloatRemember(f); return 0;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;   // like the taskbar: the focus stays where it was
+    case WM_MOUSEMOVE: {
+        POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int hot = -1;
+        for (size_t i = 0; i < f->band.items.size(); ++i) if (PtInRect(&f->band.items[i].rc, p)) hot = (int)i;
+        if (hot != f->hot) { f->hot = hot; InvalidateRect(hwnd, nullptr, FALSE); }
+        TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+    case WM_MOUSELEAVE: f->hot = -1; f->pressed = false; InvalidateRect(hwnd, nullptr, FALSE); return 0;
+    case WM_LBUTTONDOWN: if (f->hot >= 0) { f->pressed = true; SetCapture(hwnd); InvalidateRect(hwnd, nullptr, FALSE); } return 0;
+    case WM_LBUTTONUP:
+        if (f->pressed) {
+            f->pressed = false;
+            ReleaseCapture();
+            POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (f->hot >= 0 && PtInRect(&f->band.items[f->hot].rc, p)) {
+                const BandButton& bb = f->band.items[f->hot];
+                if (bb.folder) {
+                    RECT r = bb.rc;
+                    MapWindowPoints(hwnd, nullptr, (POINT*)&r, 2);
+                    Menus::Show(FolderContents(bb.path), r.left, r.bottom, false);
+                } else if (bb.action) {
+                    bb.action();
+                }
+            }
+        }
+        return 0;
+    case WM_RBUTTONUP: {
+        POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ClientToScreen(hwnd, &p);
+        FloatMenu(f, p);
+        return 0;
+    }
+    case WM_DROPFILES: {
+        HDROP d = (HDROP)wp;
+        auto files = DroppedFiles(d);
+        DragFinish(d);
+        Band b = f->band;
+        b.items.clear();   // DropInto only needs the folder
+        if (DropInto(b, files)) ReloadBands();
+        return 0;
+    }
+    case WM_CLOSE: {
+        std::string folder = f->band.spec.folder;
+        Toolbars::Toggle(folder);
+        ReloadBands();
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void OpenFloat(const Toolbars::Spec& sp)
+{
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc{ sizeof(wc) };
+        wc.lpfnWndProc = FloatProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"XPShell_FloatBar";
+        RegisterClassExW(&wc);
+        reg = true;
+    }
+    FloatWin* f = new FloatWin();
+    f->band = MakeBand(sp);
+    g_floats.push_back(f);
+    int n = std::max<int>(1, (int)f->band.items.size()), cw, ch;
+    if (sp.text) {
+        int tw = S(80);
+        for (auto& it : f->band.items) tw = std::max(tw, std::min(TextWidth(it.text), S(200)));
+        cw = tw + S(40); ch = n * S(24) + S(8);
+    } else {
+        int cols = std::min(n, 6);
+        cw = cols * S(28) + S(8); ch = ((n + cols - 1) / cols) * S(28) + S(8);
+    }
+    if (sp.fw > 0 && sp.fh > 0) { cw = MulDiv(sp.fw, g_dpi, 96); ch = MulDiv(sp.fh, g_dpi, 96); }
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME, ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_ACCEPTFILES;
+    RECT wr{ 0, 0, cw, ch };
+    AdjustWindowRectEx(&wr, style, FALSE, ex);
+    f->hwnd = CreateWindowExW(ex, L"XPShell_FloatBar", f->band.title.c_str(), style, sp.fx, sp.fy,
+                              wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, g_hInst, nullptr);
+    ShowWindow(f->hwnd, SW_SHOWNOACTIVATE);
+    HWND h = f->hwnd;
+    SetTimer(h, 2, 1000, [](HWND hw, UINT, UINT_PTR id, DWORD) {
+        KillTimer(hw, id);
+        if (FloatWin* fw = FloatOf(hw)) fw->opening = false;
+    });
+}
+
+// Keeps a window per floating toolbar: new ones open, gone ones close, others stay put.
+void SyncFloats()
+{
+    auto specs = Toolbars::Load();
+    for (size_t i = 0; i < g_floats.size();) {
+        FloatWin* f = g_floats[i];
+        auto it = std::find_if(specs.begin(), specs.end(), [&](const Toolbars::Spec& sp) {
+            return sp.floating && sp.folder == f->band.spec.folder && sp.text == f->band.spec.text;
+        });
+        if (it == specs.end()) {
+            g_floats.erase(g_floats.begin() + i);
+            DestroyWindow(f->hwnd);
+            FreeBand(f->band);
+            delete f;
+        } else {
+            f->band.spec = *it;
+            ++i;
+        }
+    }
+    for (auto& sp : specs) {
+        if (!sp.floating) continue;
+        if (std::none_of(g_floats.begin(), g_floats.end(), [&](FloatWin* f) { return f->band.spec.folder == sp.folder; }))
+            OpenFloat(sp);
+    }
+}
+
+void RefillFloats()
+{
+    for (auto* f : g_floats) {
+        FreeBand(f->band);
+        FillBand(f->band);
+        f->hot = -1;
+        InvalidateRect(f->hwnd, nullptr, FALSE);
     }
 }
 
@@ -240,12 +622,16 @@ int BandW(const Band& b)
     return b.spec.width > 0 ? std::max(GripW() + S(24), MulDiv(b.spec.width, g_dpi, 96)) : nat;
 }
 
-// Lays the toolbars out from `area`'s start; returns the space they take along the bar.
-int LayoutBands(RECT area, int rowH)
+// The space one group of toolbars wants along the bar (the right group sits by the tray).
+int GroupLength(bool right, int barLen, int w, int rowH);
+
+// Lays one group of toolbars out from `area`'s start; returns the space they take along the bar.
+int LayoutBands(RECT area, int rowH, bool right = false)
 {
     if (!Vert()) {
-        int x = area.left, end = area.left + (area.right - area.left) / 2;
+        int x = area.left, end = right ? area.right : area.left + (area.right - area.left) / 2;
         for (auto& b : g_bands) {
+            if (b.spec.right != right) continue;
             int bw = std::min(BandW(b), std::max(0, end - x));
             b.rc = RECT{ x, 0, x + bw, rowH };
             b.grip = GripW() ? RECT{ x, S(4), x + S(4), rowH - S(4) } : RECT{};
@@ -272,8 +658,9 @@ int LayoutBands(RECT area, int rowH)
         }
         return x - area.left;
     }
-    int w = area.right - area.left, y = area.top, end = area.top + (area.bottom - area.top) / 2;
+    int w = area.right - area.left, y = area.top, end = right ? area.bottom : area.top + (area.bottom - area.top) / 2;
     for (auto& b : g_bands) {
+        if (b.spec.right != right) continue;
         int top = y;
         b.grip = GripW() ? RECT{ S(4), y + S(2), w - S(4), y + S(6) } : RECT{};
         y += GripW();
@@ -295,6 +682,25 @@ int LayoutBands(RECT area, int rowH)
         b.rc = RECT{ 0, top, w, y };
     }
     return y - area.top;
+}
+
+int GroupLength(bool right, int barLen, int w, int rowH)
+{
+    (void)rowH;
+    int total = 0;
+    for (auto& b : g_bands) {
+        if (b.spec.right != right) continue;
+        if (!Vert()) { total += BandW(b); continue; }
+        // a vertical bar: rows of buttons across its width
+        int x = 0, rows = b.items.empty() ? 0 : 1;
+        for (auto& it : b.items) {
+            int bw = b.spec.text ? w - S(4) : ButtonW(b, it);
+            if (x + bw > w - S(4) && x > 0) { ++rows; x = 0; }
+            x += bw;
+        }
+        total += GripW() + (b.spec.title ? S(18) : 0) + rows * S(24) + S(4);
+    }
+    return std::min(total, barLen / 4);
 }
 
 void PaintBands(HDC dc)
@@ -357,7 +763,7 @@ void TrackItems(const std::vector<Menus::Item>& items, POINT screen)
     };
     HMENU m = build(items);
     SetForegroundWindow(g_tb);
-    UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, 0, g_tb, nullptr);
+    UINT cmd = Taskbar::TrackMenu(m, screen);
     DestroyMenu(m);
     PostMessageW(g_tb, WM_NULL, 0, 0);
     if (cmd >= 1 && cmd <= actions.size() && actions[cmd - 1]) actions[cmd - 1]();
@@ -554,8 +960,11 @@ void Layout()
     if (!vert) {
         int left = g_rcStart.right + (themed ? S(2) : S(6));
         left += LayoutBands(RECT{ left, 0, g_rcTray.left, h }, rowH);
+        int rw = GroupLength(true, w, w, rowH);
+        int rx = g_rcTray.left - S(2) - rw;
+        LayoutBands(RECT{ rx, 0, rx + rw, h }, rowH, true);
         g_tasksGrip = grip ? RECT{ left, 0, left + grip, h } : RECT{};
-        g_rcTasks = { left + grip, top, g_rcTray.left - S(6), h - bottom };
+        g_rcTasks = { left + grip, top, rw ? rx - S(4) : g_rcTray.left - S(6), h - bottom };
         if (!n) return;
         int rows = std::max(1, h / rowH), per = (n + rows - 1) / rows;
         int avail = g_rcTasks.right - g_rcTasks.left;
@@ -567,8 +976,11 @@ void Layout()
     } else {
         int y = g_rcStart.bottom + S(4);
         y += LayoutBands(RECT{ 0, y, w, g_rcTray.top }, rowH) + grip;
+        int rh = GroupLength(true, h, w, rowH);
+        int ry = g_rcTray.top - S(2) - rh;
+        LayoutBands(RECT{ 0, ry, w, ry + rh }, rowH, true);
         g_tasksGrip = RECT{};
-        g_rcTasks = { S(2), y, w - S(2), g_rcTray.top - S(4) };
+        g_rcTasks = { S(2), y, w - S(2), (rh ? ry : g_rcTray.top) - S(4) };
         int bh = rowH - top - bottom;
         for (int i = 0; i < n; ++i) g_btn.push_back(RECT{ S(2), y + i * (bh + S(2)), w - S(2), y + i * (bh + S(2)) + bh });
     }
@@ -798,7 +1210,7 @@ void TaskMenu(int i, POINT screen)
     SetMenuDefaultItem(m, SC_CLOSE, FALSE);
 
     SetForegroundWindow(g_tb);
-    UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, screen.x, screen.y, g_tb, nullptr);
+    UINT cmd = Taskbar::TrackMenu(m, screen);
     PostMessageW(g_tb, WM_NULL, 0, 0);
     DestroyMenu(m);
     if (!cmd) return;
@@ -863,7 +1275,7 @@ void BarMenu(POINT screen)
         AppendMenuW(m, MF_STRING, ID_EXIT, L"E&xit xpshell");
     }
     SetForegroundWindow(g_tb);
-    UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, screen.x, screen.y, g_tb, nullptr);
+    UINT cmd = Taskbar::TrackMenu(m, screen);
     PostMessageW(g_tb, WM_NULL, 0, 0);
     DestroyMenu(m);
     switch (cmd) {
@@ -963,6 +1375,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetTimer(hwnd, TIMER_POLL, 300, nullptr);
         SetTimer(hwnd, TIMER_CLOCK, 1000, nullptr);
         SetTimer(hwnd, TIMER_BANDS, 3000, nullptr);
+        DragAcceptFiles(hwnd, TRUE);
+        PostMessageW(hwnd, WM_XP_REFRESHTASKS + 100, 0, 0);   // the floating toolbars, once the bar is up
+        return 0;
+    case WM_XP_REFRESHTASKS + 100:
+        SyncFloats();
         return 0;
 
     case WM_TIMER:
@@ -972,12 +1389,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (wp == TIMER_BANDS) {
             // rescan the toolbars when one of their folders changed
             std::wstring sig;
-            for (auto& b : g_bands) {
-                WIN32_FILE_ATTRIBUTE_DATA ad;
-                if (GetFileAttributesExW(b.dir.c_str(), GetFileExInfoStandard, &ad))
-                    sig += std::to_wstring(ad.ftLastWriteTime.dwLowDateTime) + L";";
-            }
+            for (auto& b : g_bands) sig += FolderSig(b.dir);
             if (sig != g_bandSig) ReloadBands();
+            static std::wstring floatSig;
+            std::wstring fs;
+            for (auto* f : g_floats) fs += FolderSig(f->band.dir);
+            if (fs != floatSig) { if (!floatSig.empty()) RefillFloats(); floatSig = fs; }
         } else if (wp == TIMER_CLOCK) {
             std::wstring c = ClockText();
             if (c != g_clock) { g_clock = c; Layout(); InvalidateRect(hwnd, nullptr, FALSE); }
@@ -1003,6 +1420,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // and we can still call SetForegroundWindow because we received the input.
         return MA_NOACTIVATE;
 
+    case WM_DROPFILES: {
+        // files dropped from Explorer onto a toolbar
+        HDROP d = (HDROP)wp;
+        POINT p;
+        DragQueryPoint(d, &p);
+        auto files = DroppedFiles(d);
+        DragFinish(d);
+        int bi = -1, it = -1;
+        if (BandAt(p, bi, it) && DropInto(g_bands[bi], files)) ReloadBands();
+        return 0;
+    }
+
     case WM_SETCURSOR:
         if (!g_locked && LOWORD(lp) == HTCLIENT) {
             POINT p;
@@ -1015,6 +1444,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
 
     case WM_LBUTTONUP:
+        if (g_moveBand >= 0) {
+            std::string folder = g_bands[g_moveBand].spec.folder;
+            int index = g_moveBand;
+            g_moveBand = -1;
+            ReleaseCapture();
+            if (g_floatHint) {
+                POINT sp;
+                GetCursorPos(&sp);
+                Toolbars::Edit(folder, [&](Toolbars::Spec& s2) {
+                    s2.floating = true; s2.fx = sp.x - S(30); s2.fy = sp.y - S(12); s2.fw = s2.fh = 0;
+                });
+            } else {
+                (void)index;
+                std::vector<Toolbars::Spec> docked;
+                for (auto& b : g_bands) docked.push_back(b.spec);
+                Toolbars::SaveDocked(docked);
+            }
+            g_floatHint = false;
+            ReloadBands();
+            return 0;
+        }
         if (g_dragBand >= 0) {
             auto v = Toolbars::Load();
             for (auto& sp : v) if (sp.folder == g_bands[g_dragBand].spec.folder) sp.width = g_bands[g_dragBand].spec.width;
@@ -1029,8 +1479,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int bi = -1, it = -1;
             InvalidateRect(hwnd, nullptr, FALSE);
             if (BandAt(p, bi, it) && it >= 0 && bi == g_hotBand && it == g_hotItem) {
-                auto act = g_bands[bi].items[it].action;
-                if (act) act();
+                const BandButton& bb = g_bands[bi].items[it];
+                if (bb.folder) {
+                    RECT r = bb.rc;
+                    MapWindowPoints(hwnd, nullptr, (POINT*)&r, 2);
+                    ShowFolderMenu(bb.path, r);
+                } else if (bb.action) {
+                    bb.action();
+                }
             }
             return 0;
         }
@@ -1042,6 +1498,56 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_MOUSEMOVE: {
+        if (g_moveBand >= 0) {
+            // past another toolbar's middle: they change places; well off the bar: it will float
+            POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) }, sp;
+            GetCursorPos(&sp);
+            RECT bar;
+            GetWindowRect(hwnd, &bar);
+            InflateRect(&bar, S(48), S(48));
+            bool offBar = !PtInRect(&bar, sp);
+            g_floatHint = offBar;
+            SetCursor(LoadCursorW(nullptr, offBar ? IDC_CROSS : IDC_SIZEALL));
+            if (offBar) return 0;
+            {
+                // over the far side of the task buttons: it goes to the toolbars by the clock (or
+                // back to the ones after the Start button)
+                int a = Vert() ? p.y : p.x, lo = Vert() ? g_rcTasks.top : g_rcTasks.left;
+                int len = Vert() ? g_rcTasks.bottom - g_rcTasks.top : g_rcTasks.right - g_rcTasks.left;
+                bool& r = g_bands[g_moveBand].spec.right;
+                bool want = r;
+                if (len > 0 && a >= lo + len * 2 / 3) want = true;
+                else if (len > 0 && a <= lo + len / 3 && a >= lo - S(4)) want = false;
+                if (want != r) {
+                    r = want;
+                    Band moving = std::move(g_bands[g_moveBand]);
+                    g_bands.erase(g_bands.begin() + g_moveBand);
+                    size_t at = 0;
+                    while (at < g_bands.size() && !g_bands[at].spec.right) ++at;
+                    g_bands.insert(g_bands.begin() + at, std::move(moving));
+                    g_moveBand = (int)at;
+                    Layout();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            for (size_t i = 0; i < g_bands.size(); ++i) {
+                if ((int)i == g_moveBand || g_bands[i].spec.right != g_bands[g_moveBand].spec.right) continue;
+                const RECT& r = g_bands[i].rc;
+                int a = Vert() ? p.y : p.x, lo = Vert() ? r.top : r.left, hi = Vert() ? r.bottom : r.right;
+                if (a < lo || a >= hi) continue;
+                bool past = (int)i < g_moveBand ? a < (lo + hi) / 2 : a >= (lo + hi) / 2;
+                if (!past) continue;
+                Band moving = std::move(g_bands[g_moveBand]);
+                g_bands.erase(g_bands.begin() + g_moveBand);
+                g_bands.insert(g_bands.begin() + i, std::move(moving));
+                g_moveBand = (int)i;
+                Layout();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                break;
+            }
+            return 0;
+        }
         if (g_dragBand >= 0) {
             Band& b = g_bands[g_dragBand];
             int nw = std::max<int>(GripW() + S(24), GET_X_LPARAM(lp) - b.rc.left);
@@ -1101,13 +1607,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN: {
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int hit = HitTest(pt);
-        if (!g_locked && !Vert()) {
-            // a grip after a toolbar resizes that toolbar
-            for (size_t bi = 0; bi < g_bands.size(); ++bi) {
-                RECT g = bi + 1 < g_bands.size() ? g_bands[bi + 1].grip : g_tasksGrip;
-                if (g.right - g.left < S(4)) continue;
-                RECT hit{ g.left - S(2), 0, g.right + S(2), 10000 };
-                if (PtInRect(&hit, pt)) { g_dragBand = (int)bi; SetCapture(hwnd); return 0; }
+        if (!g_locked) {
+            // a toolbar's grip or title moves it; its far end resizes it
+            if (Vert())
+                for (size_t bi = 0; bi < g_bands.size(); ++bi) {
+                    const Band& b = g_bands[bi];
+                    RECT hit{ 0, b.grip.top - S(2), 10000, b.grip.bottom + S(2) };
+                    if ((b.grip.bottom > b.grip.top && PtInRect(&hit, pt)) || (b.spec.title && PtInRect(&b.rcTitle, pt))) {
+                        g_moveBand = (int)bi;
+                        g_floatHint = false;
+                        SetCapture(hwnd);
+                        return 0;
+                    }
+                }
+            for (size_t bi = 0; bi < g_bands.size() && Vert() == false; ++bi) {
+                const Band& b = g_bands[bi];
+                RECT hit{ b.grip.left - S(2), 0, b.grip.right + S(2), 10000 };
+                bool onGrip = (b.grip.right > b.grip.left && PtInRect(&hit, pt)) || (b.spec.title && PtInRect(&b.rcTitle, pt));
+                if (onGrip) {
+                    g_moveBand = (int)bi;
+                    g_floatHint = false;
+                    SetCapture(hwnd);
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                    return 0;
+                }
+            }
+            for (size_t bi = 0; bi < g_bands.size() && !Vert(); ++bi) {
+                const RECT& r = g_bands[bi].rc;
+                if (g_bands[bi].spec.right) continue;
+                if (pt.x >= r.right - S(4) && pt.x < r.right + S(3)) { g_dragBand = (int)bi; SetCapture(hwnd); return 0; }
             }
         }
         {
@@ -1124,10 +1652,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         mi.text = b.items[k].text;
                         mi.iconPath = b.items[k].path;
                         mi.action = b.items[k].action;
+                        if (b.items[k].folder) {
+                            std::wstring sub = b.items[k].path;
+                            mi.action = nullptr;
+                            mi.submenu = [sub] { return FolderContents(sub); };
+                        }
                         m.push_back(mi);
                     }
-                    POINT sp = pt;
-                    ClientToScreen(hwnd, &sp);
+                    RECT r = b.rcChevron;
+                    MapWindowPoints(hwnd, nullptr, (POINT*)&r, 2);
+                    POINT sp = Taskbar::MenuAnchor(POINT{ r.left, r.top });
                     Menus::Show(std::move(m), sp.x, sp.y, g_edge == BOTTOM);
                     return 0;
                 }
@@ -1213,11 +1747,39 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+void ShowFolderMenu(const std::wstring& dir, RECT b)
+{
+    POINT p = Taskbar::MenuAnchor(POINT{ b.left, b.top });
+    switch (g_edge) {
+    case TOP: Menus::Show(FolderContents(dir), b.left, p.y, false); break;
+    case LEFT: Menus::Show(FolderContents(dir), p.x, b.top, false); break;
+    case RIGHT: Menus::Show(FolderContents(dir), p.x - S(200), b.top, false); break;
+    default: Menus::Show(FolderContents(dir), b.left, p.y, true); break;
+    }
+}
+
 void ReloadBands()
 {
     LoadBands();
     g_hotBand = g_hotItem = -1;
     if (g_tb) { Layout(); InvalidateRect(g_tb, nullptr, FALSE); }
+    SyncFloats();
+}
+
+void FloatMenu(FloatWin* f, POINT screen)
+{
+    std::string folder = f->band.spec.folder;
+    std::wstring dir = f->band.dir;
+    Menus::Item sep;
+    sep.separator = true;
+    TrackItems({ MI(L"Show Text", [folder] {
+                     Toolbars::Edit(folder, [](Toolbars::Spec& sp) { sp.text = !sp.text; sp.fw = sp.fh = 0; });
+                     ReloadBands();
+                 }, f->band.spec.text ? 1 : 0),
+                 sep, MI(L"Open Folder", [dir] { Platform::Launch(dir, L"", g_tb); }),
+                 MI(L"Dock to Taskbar", [folder] { Toolbars::Edit(folder, [](Toolbars::Spec& sp) { sp.floating = false; }); ReloadBands(); }),
+                 sep, MI(L"Close Toolbar", [folder] { Toolbars::Toggle(folder); ReloadBands(); }) },
+               screen);
 }
 
 } // namespace
@@ -1227,6 +1789,34 @@ namespace Taskbar {
 HWND Window() { return g_tb; }
 int  Height() { return RowH(); }
 int  Edge() { return g_edge; }
+
+POINT MenuAnchor(POINT p)
+{
+    RECT b = BarRect();
+    switch (g_edge) {
+    case TOP: p.y = b.bottom; break;
+    case LEFT: p.x = b.right; break;
+    case RIGHT: p.x = b.left; break;
+    default: p.y = b.top; break;
+    }
+    return p;
+}
+
+UINT TrackMenu(HMENU m, POINT screen)
+{
+    RECT bar = BarRect();
+    if (g_tb) GetWindowRect(g_tb, &bar);
+    TPMPARAMS tp{ sizeof(tp), bar };
+    UINT align;
+    switch (g_edge) {
+    case TOP: align = TPM_TOPALIGN | TPM_VERTICAL; break;
+    case LEFT: align = TPM_LEFTALIGN | TPM_HORIZONTAL; break;
+    case RIGHT: align = TPM_RIGHTALIGN | TPM_HORIZONTAL; break;
+    default: align = TPM_BOTTOMALIGN | TPM_VERTICAL; break;
+    }
+    POINT p = MenuAnchor(screen);
+    return TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, p.x, p.y, g_tb, &tp);
+}
 
 void PlaceMenu(int mw, int mh, int& x, int& y)
 {

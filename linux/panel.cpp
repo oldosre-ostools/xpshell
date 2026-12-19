@@ -106,11 +106,38 @@ constexpr int HIT_NONE = -1, HIT_START = -2, HIT_TRAY = -3, HIT_BAND = -4;
 
 // ---- toolbars ------------------------------------------------------------------------------
 
+void ReloadFloaterItems();
+std::vector<std::string> AllBandFolders();
+
 struct BandButton {
     std::string text, icon;
     std::function<void()> action;
     Rect rc;
+    std::string folder;          // a folder: clicking it opens its contents as a menu
 };
+
+std::vector<BandButton> BandItems(const std::string& folder, const std::string& dir);
+
+// A folder's contents as a menu, sub-folders as cascading sub-menus (as Explorer's toolbars
+// and the Start menu do). Built when opened.
+std::vector<MenuItem> FolderContentsMenu(const std::string& dir)
+{
+    std::vector<MenuItem> v;
+    for (auto& b : BandItems("", dir)) {
+        MenuItem m;
+        m.text = b.text;
+        m.icon = b.icon;
+        if (!b.folder.empty()) {
+            std::string sub = b.folder;
+            m.submenu = [sub] { return FolderContentsMenu(sub); };
+        } else {
+            m.action = b.action;
+        }
+        v.push_back(m);
+    }
+    if (v.empty()) { MenuItem e; e.text = "(Empty)"; e.disabled = true; v.push_back(e); }
+    return v;
+}
 
 struct Band {
     Toolbars::Spec spec;
@@ -205,6 +232,7 @@ std::vector<BandButton> BandItems(const std::string& folder, const std::string& 
         b.text = n;
         b.icon = FileIcon(full, isDir);
         b.action = [full] { Apps::Open(full); };
+        if (isDir) b.folder = full;
         if (!isDir && n.size() > 8 && n.compare(n.size() - 8, 8, ".desktop") == 0) {
             Apps::App a;
             if (!Apps::ParseDesktopFile(full, a)) continue;
@@ -220,19 +248,92 @@ std::vector<BandButton> BandItems(const std::string& folder, const std::string& 
     return v;
 }
 
+Band MakeBand(const Toolbars::Spec& sp)
+{
+    Band b;
+    b.spec = sp;
+    b.dir = BandFolder(sp.folder);
+    const char* t = Toolbars::BuiltinTitle(sp.folder);
+    b.title = t ? t : sp.folder.substr(sp.folder.find_last_of('/') + 1);
+    b.items = BandItems(sp.folder, b.dir);
+    return b;
+}
+
+// The toolbars on the taskbar, in order (floating ones have windows of their own).
 std::vector<Band> LoadBands()
 {
     std::vector<Band> out;
-    for (auto& sp : Toolbars::Load()) {
-        Band b;
-        b.spec = sp;
-        b.dir = BandFolder(sp.folder);
-        const char* t = Toolbars::BuiltinTitle(sp.folder);
-        b.title = t ? t : sp.folder.substr(sp.folder.find_last_of('/') + 1);
-        b.items = BandItems(sp.folder, b.dir);
-        out.push_back(std::move(b));
-    }
+    for (auto& sp : Toolbars::Load())
+        if (!sp.floating) out.push_back(MakeBand(sp));
+    // the left group first, then the right one (dragging relies on it)
+    std::stable_partition(out.begin(), out.end(), [](const Band& b) { return !b.spec.right; });
     return out;
+}
+
+// Runs a program with arguments, no shell in between.
+bool Run(std::vector<std::string> argv)
+{
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        setsid();
+        std::vector<char*> a;
+        for (auto& s : argv) a.push_back((char*)s.c_str());
+        a.push_back(nullptr);
+        execvp(a[0], a.data());
+        _exit(127);
+    }
+    return true;
+}
+
+std::string BaseName(const std::string& p)
+{
+    std::string q = p;
+    while (q.size() > 1 && q.back() == '/') q.pop_back();
+    return q.substr(q.find_last_of('/') + 1);
+}
+
+// Files dropped onto a toolbar. Quick Launch gets launchers (a program's .desktop file, a
+// launcher for an executable, a link to anything else); Links gets bookmarks for folders; other
+// toolbars get copies in their folder.
+bool DropInto(const Band& b, const std::vector<std::string>& paths)
+{
+    if (b.spec.folder == ":links") {
+        std::string file = HomeDir() + "/.config/gtk-3.0/bookmarks";
+        mkdir((HomeDir() + "/.config/gtk-3.0").c_str(), 0755);
+        std::ofstream f(file, std::ios::app);
+        bool any = false;
+        for (auto& p : paths) {
+            struct stat st;
+            if (stat(p.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+            gchar* uri = g_filename_to_uri(p.c_str(), nullptr, nullptr);
+            if (uri) { f << uri << "\n"; g_free(uri); any = true; }
+        }
+        return any;
+    }
+    if (Toolbars::ShortcutsOnDrop(b.spec.folder)) {
+        for (auto& p : paths) {
+            std::string name = BaseName(p), dest = b.dir + "/" + name;
+            struct stat st;
+            if (stat(p.c_str(), &st) != 0) continue;
+            if (name.size() > 8 && name.compare(name.size() - 8, 8, ".desktop") == 0) {
+                std::ifstream in(p, std::ios::binary);
+                std::ofstream out(dest, std::ios::binary);
+                out << in.rdbuf();
+            } else if (S_ISREG(st.st_mode) && access(p.c_str(), X_OK) == 0) {
+                std::ofstream out(dest + ".desktop");
+                out << "[Desktop Entry]\nType=Application\nName=" << name << "\nExec=\"" << p
+                    << "\"\nIcon=application-x-executable\n";
+            } else {
+                symlink(p.c_str(), dest.c_str());
+            }
+        }
+        return true;
+    }
+    std::vector<std::string> argv = { "cp", "-rn", "--" };
+    argv.insert(argv.end(), paths.begin(), paths.end());
+    argv.push_back(b.dir + "/");
+    return Run(argv);
 }
 
 int TextW(const std::string& t, int px = S(11))
@@ -258,8 +359,11 @@ class Bar : public XWin {
 public:
     std::vector<Task> tasks;
     std::vector<Rect> btn;
-    Rect rcStart, rcTasks, rcTray, rcClock, rcBands;
-    enum { DRAG_NONE, DRAG_MOVE, DRAG_SIZE, DRAG_BAND } drag = DRAG_NONE;
+    Rect rcStart, rcTasks, rcTray, rcClock, rcBands, rcBandsR;   // toolbars after the Start button, and by the tray
+    enum { DRAG_NONE, DRAG_MOVE, DRAG_SIZE, DRAG_BAND, DRAG_BANDMOVE } drag = DRAG_NONE;
+    bool floatHint = false;      // DRAG_BANDMOVE: let go here and the toolbar floats
+    int dropBand = -1;           // the toolbar files are being dragged over
+    Xdnd::Target dnd;
     std::vector<Band> bands;
     int dragBand = -1;           // DRAG_BAND: the toolbar being resized
     int hotBand = -1, hotItem = -1, bandTipTimer = 0;
@@ -360,11 +464,15 @@ public:
         int n = (int)tasks.size();
         if (!vert) {
             int left = rcStart.right() + (themed ? S(2) : S(6));
-            rcBands = Rect{ left, 0, BandsWidth(), h };
-            LayoutBands();
+            rcBands = Rect{ left, 0, BandsWidth(false), h };
+            LayoutBands(false, rcBands);
+            int rw = BandsWidth(true);
+            rcBandsR = Rect{ rcTray.x - S(2) - rw, 0, rw, h };
+            LayoutBands(true, rcBandsR);
             left += rcBands.w + grip;
             tasksGrip = grip ? Rect{ left - grip, 0, grip, h } : Rect{};
-            rcTasks = { left, top, rcTray.x - S(6) - left, h - top - bottom };
+            int right = rw ? rcBandsR.x - S(4) : rcTray.x - S(6);
+            rcTasks = { left, top, right - left, h - top - bottom };
             if (!n) return;
             // rows of buttons, filled left to right, top to bottom
             int rows = std::max(1, h / rowH);
@@ -377,11 +485,14 @@ public:
             }
         } else {
             int y = rcStart.bottom() + S(4);
-            rcBands = Rect{ 0, y, w, BandsHeight() };
-            LayoutBands();
+            rcBands = Rect{ 0, y, w, BandsHeight(false) };
+            LayoutBands(false, rcBands);
+            int rh = BandsHeight(true);
+            rcBandsR = Rect{ 0, rcTray.y - S(2) - rh, w, rh };
+            LayoutBands(true, rcBandsR);
             y += rcBands.h + grip;
             tasksGrip = Rect{};
-            rcTasks = { S(2), y, w - S(4), rcTray.y - S(4) - y };
+            rcTasks = { S(2), y, w - S(4), (rh ? rcBandsR.y : rcTray.y) - S(4) - y };
             int bh = rowH - top - bottom;
             for (int i = 0; i < n; ++i) btn.push_back(Rect{ rcTasks.x, y + i * (bh + S(2)), rcTasks.w, bh });
         }
@@ -401,12 +512,12 @@ public:
         int nat = NaturalW(b);
         return b.spec.width > 0 ? std::max(GripW() + S(24), (int)std::lround(b.spec.width * (S(1000) / 1000.0))) : nat;
     }
-    int BandsWidth()
+    int BandsWidth(bool right)
     {
         if (Vert()) return 0;
         int total = 0;
-        for (auto& b : bands) total += BandW(b);
-        return std::min(total, w / 2);
+        for (auto& b : bands) if (b.spec.right == right) total += BandW(b);
+        return std::min(total, right ? w / 4 : w / 2);
     }
     int BandRowsH(const Band& b) const
     {
@@ -419,19 +530,22 @@ public:
         }
         return rows * rowH;
     }
-    int BandsHeight()
+    int BandsHeight(bool right)
     {
         if (!Vert()) return 0;
         int total = 0;
-        for (auto& b : bands) total += GripW() + (b.spec.title ? S(18) : 0) + BandRowsH(b) + S(4);
-        return std::min(total, h / 2);
+        for (auto& b : bands)
+            if (b.spec.right == right) total += GripW() + (b.spec.title ? S(18) : 0) + BandRowsH(b) + S(4);
+        return std::min(total, right ? h / 4 : h / 2);
     }
 
-    void LayoutBands()
+    // Lays out one group of toolbars (the left or right one) inside its area.
+    void LayoutBands(bool right, Rect area)
     {
         if (!Vert()) {
-            int x = rcBands.x, end = rcBands.right();
+            int x = area.x, end = area.right();
             for (auto& b : bands) {
+                if (b.spec.right != right) continue;
                 int bw = std::min(BandW(b), std::max(0, end - x));
                 b.rc = Rect{ x, 0, bw, RowH() };
                 b.grip = GripW() ? Rect{ x, S(4), S(4), RowH() - S(8) } : Rect{};
@@ -456,8 +570,9 @@ public:
                 x += bw;
             }
         } else {
-            int y = rcBands.y, end = rcBands.bottom();
+            int y = area.y, end = area.bottom();
             for (auto& b : bands) {
+                if (b.spec.right != right) continue;
                 int top = y;
                 b.grip = GripW() ? Rect{ S(4), y + S(2), w - S(8), S(4) } : Rect{};
                 y += GripW();
@@ -512,7 +627,18 @@ public:
                     Skin::BarLabel(cr, tr, it.text, Draw::Left);
                 }
             }
-            if (b.rcChevron.w) BarText(cr, b.rcChevron, "\xC2\xBB");   // »
+            if (b.rcChevron.w) BarText(cr, b.rcChevron, "\xC2\xBB");
+            if ((int)bi == dropBand) {
+                // files dragged over it: a frame shows where they go
+                cairo_save(cr);
+                cairo_set_source_rgba(cr, 1, 1, 1, 0.9);
+                cairo_set_line_width(cr, S(2));
+                double d[] = { (double)S(3), (double)S(2) };
+                cairo_set_dash(cr, d, 2, 0);
+                cairo_rectangle(cr, b.rc.x + S(1), b.rc.y + S(2), b.rc.w - S(2), b.rc.h - S(4));
+                cairo_stroke(cr);
+                cairo_restore(cr);
+            }   // »
         }
     }
 
@@ -595,6 +721,80 @@ public:
         hotBand = hotItem = -1;
         Layout();
         redraw();
+        Floaters();
+    }
+
+    void Floaters();   // the floating toolbars' windows, matched to the settings
+
+    // Dragging a toolbar by its grip: it changes places with the toolbar it is dragged over,
+    // and floats off in its own window if it is let go well away from the bar.
+    void MoveBand(int lx, int ly, int rx, int ry)
+    {
+        Rect b = BarRect();
+        int m = S(48);
+        bool far = rx < b.x - m || rx >= b.right() + m || ry < b.y - m || ry >= b.bottom() + m;
+        if (far != floatHint) {
+            floatHint = far;
+            XChangeActivePointerGrab(dpy, ButtonReleaseMask | PointerMotionMask,
+                                     XCreateFontCursor(dpy, far ? XC_plus : XC_fleur), CurrentTime);
+        }
+        if (far) return;
+        // over the far side of the task buttons: it goes to the other group, the toolbars that sit
+        // against the clock (or back next to the Start button)
+        {
+            int a = Vert() ? ly : lx, lo = Vert() ? rcTasks.y : rcTasks.x, len = Vert() ? rcTasks.h : rcTasks.w;
+            bool& r = bands[dragBand].spec.right;
+            bool want = r;
+            if (a >= lo + len * 2 / 3 || (len <= 0 && a > (Vert() ? rcBands.bottom() : rcBands.right()))) want = true;
+            else if (a <= lo + len / 3 && a >= lo - S(4)) want = false;
+            if (a < lo && !r) want = false;
+            if (want != r) {
+                r = want;
+                // first in the right group (by the tasks), last in the left one
+                Band moving = std::move(bands[dragBand]);
+                bands.erase(bands.begin() + dragBand);
+                size_t at = 0;
+                if (want) { while (at < bands.size() && !bands[at].spec.right) ++at; }
+                else { while (at < bands.size() && !bands[at].spec.right) ++at; }
+                bands.insert(bands.begin() + at, std::move(moving));
+                dragBand = (int)at;
+                Layout();
+                redraw();
+                return;
+            }
+        }
+        for (size_t i = 0; i < bands.size(); ++i) {
+            if ((int)i == dragBand || bands[i].spec.right != bands[dragBand].spec.right) continue;
+            const Rect& r = bands[i].rc;
+            bool over = Vert() ? ly >= r.y && ly < r.bottom() : lx >= r.x && lx < r.right();
+            if (!over) continue;
+            // past the other toolbar's middle: swap them
+            bool past = Vert() ? ((int)i < dragBand ? ly < r.y + r.h / 2 : ly >= r.y + r.h / 2)
+                               : ((int)i < dragBand ? lx < r.x + r.w / 2 : lx >= r.x + r.w / 2);
+            if (!past) continue;
+            Band moving = std::move(bands[dragBand]);
+            bands.erase(bands.begin() + dragBand);
+            bands.insert(bands.begin() + i, std::move(moving));
+            dragBand = (int)i;
+            Layout();
+            redraw();
+            break;
+        }
+    }
+
+    void EndMoveBand(int rx, int ry)
+    {
+        std::string folder = bands[dragBand].spec.folder;
+        if (floatHint) {
+            int fx = rx - S(30), fy = ry - S(12);
+            Toolbars::Edit(folder, [&](Toolbars::Spec& sp) { sp.floating = true; sp.fx = fx; sp.fy = fy; sp.fw = sp.fh = 0; });
+        } else {
+            std::vector<Toolbars::Spec> docked;
+            for (auto& b : bands) docked.push_back(b.spec);
+            Toolbars::SaveDocked(docked);
+        }
+        floatHint = false;
+        ReloadBands();
     }
 
     bool Fits(const Rect& r) const { return r.right() <= rcTasks.right() && r.bottom() <= rcTasks.bottom() + S(2); }
@@ -636,6 +836,13 @@ public:
             int rows = std::clamp((t + RowH() / 2) / RowH(), 1, std::max(1, s.h / 2 / RowH()));
             if (rows != g_rows) { g_rows = rows; ApplyGeometry(); }
         }
+    }
+
+    bool OnBandEnd(int x, int y) const
+    {
+        if (Vert()) return false;
+        for (auto& b : bands) if (!b.spec.right && y >= 0 && y < h && x >= b.rc.right() - S(4) && x < b.rc.right() + S(3)) return true;
+        return false;
     }
 
     void SetSizeCursor(bool on)
@@ -1167,6 +1374,7 @@ public:
 
     void onEvent(XEvent& ev) override
     {
+        if (dnd.Handle(ev)) return;
         switch (ev.type) {
         case Expose: if (ev.xexpose.count == 0) redraw(); break;
         case ClientMessage:
@@ -1182,6 +1390,7 @@ public:
             }
             break;
         case MotionNotify: {
+            if (drag == DRAG_BANDMOVE) { MoveBand(ev.xmotion.x, ev.xmotion.y, ev.xmotion.x_root, ev.xmotion.y_root); break; }
             if (drag == DRAG_BAND) {
                 // the band's right end follows the pointer
                 Band& b = bands[dragBand];
@@ -1212,7 +1421,7 @@ public:
                     });
                 }
             }
-            SetSizeCursor(!g_locked && OnSizeEdge(ev.xmotion.x, ev.xmotion.y));
+            SetSizeCursor(!g_locked && (OnSizeEdge(ev.xmotion.x, ev.xmotion.y) || OnBandEnd(ev.xmotion.x, ev.xmotion.y)));
             TrayHover(ev.xmotion.x, ev.xmotion.y);
             int ht = HitTest(ev.xmotion.x, ev.xmotion.y);
             if (ht != hot) { hot = ht; redraw(); }
@@ -1226,6 +1435,12 @@ public:
             redraw();
             break;
         case ButtonRelease:
+            if (drag == DRAG_BANDMOVE && ev.xbutton.button == 1) {
+                drag = DRAG_NONE;
+                XUngrabPointer(dpy, CurrentTime);
+                EndMoveBand(ev.xbutton.x_root, ev.xbutton.y_root);
+                break;
+            }
             if (drag == DRAG_BAND && ev.xbutton.button == 1) {
                 drag = DRAG_NONE;
                 XUngrabPointer(dpy, CurrentTime);
@@ -1246,29 +1461,48 @@ public:
                 pressedBand = false;
                 int bi = -1, it = -1;
                 if (BandAt(ev.xbutton.x, ev.xbutton.y, bi, it) && bi == hotBand && it == hotItem && it >= 0) {
-                    auto act = bands[bi].items[it].action;
+                    const BandButton& bb = bands[bi].items[it];
+                    auto act = bb.action;
                     redraw();
-                    if (act) act();
+                    if (!bb.folder.empty()) {
+                        // a folder: its contents drop down from the button, away from the screen edge
+                        int sx, sy;
+                        ScreenPoint(bb.rc.x, bb.rc.y, sx, sy);
+                        Rect bar = BarRect();
+                        switch (g_edge) {
+                        case TOP: Popups::ShowMenu(FolderContentsMenu(bb.folder), sx, bar.bottom()); break;
+                        case LEFT: Popups::ShowMenu(FolderContentsMenu(bb.folder), bar.right(), sy); break;
+                        case RIGHT: Popups::ShowMenu(FolderContentsMenu(bb.folder), bar.x - S(180), sy); break;
+                        default: Popups::ShowMenu(FolderContentsMenu(bb.folder), sx, bar.y, true); break;
+                        }
+                    } else if (act) act();
                 } else {
                     redraw();
                 }
             }
             break;
         case ButtonPress: {
-            if (!g_locked && ev.xbutton.button == 1 && !Popups::AnyOpen() && !Vert()) {
-                // a grip after a toolbar resizes that toolbar
-                for (size_t bi = 0; bi < bands.size(); ++bi) {
-                    Rect g = bi + 1 < bands.size() ? bands[bi + 1].grip : tasksGrip;
-                    g.x -= S(2); g.w += S(4); g.y = 0; g.h = h;
-                    if (g.w > S(4) && g.contains(ev.xbutton.x, ev.xbutton.y)) {
-                        drag = DRAG_BAND;
+            if (!g_locked && ev.xbutton.button == 1 && !Popups::AnyOpen()) {
+                int x = ev.xbutton.x, y = ev.xbutton.y;
+                // a toolbar's grip or title moves it (first, as the next grip touches the end of
+                // the toolbar before it); its far end resizes it
+                for (int pass = 0; pass < 2 && drag == DRAG_NONE; ++pass)
+                for (size_t bi = 0; bi < bands.size() && drag == DRAG_NONE; ++bi) {
+                    const Band& b = bands[bi];
+                    Rect g = b.grip;
+                    if (Vert()) { g.x = 0; g.w = w; g.y -= S(2); g.h += S(4); }
+                    else { g.x -= S(2); g.w += S(4); g.y = 0; g.h = h; }
+                    bool onGrip = pass == 0 && ((b.grip.w && g.contains(x, y)) || (b.rcTitle.w && b.rcTitle.contains(x, y)));
+                    bool onEnd = pass == 1 && !Vert() && !b.spec.right && x >= b.rc.right() - S(4) && x < b.rc.right() + S(3) && y >= 0 && y < h;
+                    if (onGrip || onEnd) {
+                        drag = onGrip ? DRAG_BANDMOVE : DRAG_BAND;
                         dragBand = (int)bi;
+                        floatHint = false;
                         XGrabPointer(dpy, win, False, ButtonReleaseMask | PointerMotionMask, GrabModeAsync, GrabModeAsync,
-                                     None, XCreateFontCursor(dpy, XC_sb_h_double_arrow), CurrentTime);
-                        break;
+                                     None, XCreateFontCursor(dpy, onGrip ? XC_fleur : XC_sb_h_double_arrow), CurrentTime);
                     }
                 }
-                if (drag == DRAG_BAND) break;
+                if (drag != DRAG_NONE) break;
             }
             {
                 int bi = -1, it = -1;
@@ -1282,6 +1516,11 @@ public:
                         Band& b = bands[bi];
                         for (size_t k = b.shown; k < b.items.size(); ++k) {
                             MenuItem mi; mi.text = b.items[k].text; mi.icon = b.items[k].icon; mi.action = b.items[k].action;
+                            if (!b.items[k].folder.empty()) {
+                                std::string sub = b.items[k].folder;
+                                mi.action = nullptr;
+                                mi.submenu = [sub] { return FolderContentsMenu(sub); };
+                            }
                             m.push_back(mi);
                         }
                         Popups::ShowMenu(m, ev.xbutton.x_root, ev.xbutton.y_root, g_edge == BOTTOM);
@@ -1375,6 +1614,279 @@ public:
 
 Bar* g_bar = nullptr;
 
+// ---- floating toolbars -----------------------------------------------------------------------
+
+// A toolbar dragged off the taskbar: a small tool window of its own (Windows 98 let toolbars
+// float like this). Dragging it back over the taskbar docks it again.
+class FloatBar : public XWin {
+public:
+    Band band;
+    int hot = -1;
+    bool pressed = false, dropOver = false;
+    int saveTimer = 0;
+    Xdnd::Target dnd;
+
+    int Cell() const { return S(28); }
+    int RowH() const { return S(24); }
+
+    void LayoutItems()
+    {
+        int x = S(4), y = S(4);
+        for (auto& it : band.items) {
+            int bw = band.spec.text ? w - S(8) : Cell();
+            if (x + bw > w - S(4) && x > S(4)) { x = S(4); y += band.spec.text ? RowH() : Cell(); }
+            it.rc = Rect{ x, y, bw, band.spec.text ? RowH() : Cell() };
+            x += bw;
+        }
+    }
+
+    // A size for the items: up to six across, or one column with their names.
+    void NaturalSize(int& nw, int& nh) const
+    {
+        int n = std::max<int>(1, (int)band.items.size());
+        if (band.spec.text) {
+            int tw = S(80);
+            for (auto& it : band.items) tw = std::max(tw, std::min(TextW(it.text), S(200)));
+            nw = tw + S(40);
+            nh = n * RowH() + S(8);
+        } else {
+            int cols = std::min(n, 6), rows = (n + cols - 1) / cols;
+            nw = cols * Cell() + S(8);
+            nh = rows * Cell() + S(8);
+        }
+    }
+
+    void paint(cairo_t* cr) override
+    {
+        Rect all{ 0, 0, w, h };
+        bool gtk = Skin::Gtk();
+        if (gtk) Skin::DialogBackground(cr, all);
+        else Draw::Fill(cr, all, C(0xECE9D8));   // Luna's window face
+        LayoutItems();
+        for (size_t i = 0; i < band.items.size(); ++i) {
+            const BandButton& it = band.items[i];
+            if ((int)i == hot) {
+                if (Skin::Gtk()) Skin::MenuItem(cr, it.rc, true, false);
+                else Draw::RoundFill(cr, it.rc, S(3), pressed ? C(0x98B5E2) : C(0xC1D2EE), C(0x316AC5));
+            }
+            int is = S(16);
+            cairo_surface_t* ic = Draw::ThemeIcon(it.icon.empty() ? "application-x-executable" : it.icon, is);
+            if (!ic) ic = Draw::ThemeIcon("application-x-executable", is);
+            int ix = band.spec.text ? it.rc.x + S(4) : it.rc.x + (it.rc.w - is) / 2;
+            Draw::Icon(cr, ic, ix, it.rc.y + (it.rc.h - is) / 2, is);
+            if (band.spec.text) {
+                Rect tr{ ix + is + S(6), it.rc.y, it.rc.right() - ix - is - S(8), it.rc.h };
+                if (!gtk) Draw::Text(cr, it.text, tr, S(11), C(0x000000));
+                else if ((int)i == hot) Draw::Text(cr, it.text, tr, S(11), Skin::MenuText(true, false));
+                else Skin::DialogText(cr, tr, it.text);
+            }
+        }
+        if (band.items.empty()) {
+            Rect er{ S(6), 0, w - S(12), h };
+            if (gtk) Skin::DialogText(cr, er, "(Empty)", Draw::Center);
+            else Draw::Text(cr, "(Empty)", er, S(11), C(0x808080), Draw::Center);
+        }
+        if (dropOver) {
+            cairo_set_source_rgba(cr, 0.19, 0.42, 0.77, 0.9);
+            cairo_set_line_width(cr, S(2));
+            cairo_rectangle(cr, S(1), S(1), w - S(2), h - S(2));
+            cairo_stroke(cr);
+        }
+    }
+
+    int At(int x, int y) const
+    {
+        for (size_t i = 0; i < band.items.size(); ++i) if (band.items[i].rc.contains(x, y)) return (int)i;
+        return -1;
+    }
+
+    // Where the window is on screen now (its own corner, inside the frame).
+    void ScreenPos(int& x, int& y) const
+    {
+        Window child;
+        XTranslateCoordinates(dpy, win, root, 0, 0, &x, &y, &child);
+    }
+
+    void Remember()
+    {
+        int x, y;
+        ScreenPos(x, y);
+        std::string folder = band.spec.folder;
+        // let go over the taskbar: back onto it
+        Rect bar = BarRect();
+        Rect me{ x, y, w, h };
+        bool overBar = me.x < bar.right() && me.right() > bar.x && me.y < bar.bottom() && me.bottom() > bar.y;
+        double k = S(1000) / 1000.0;
+        Toolbars::Edit(folder, [&](Toolbars::Spec& sp) {
+            if (overBar) { sp.floating = false; return; }
+            sp.fx = x; sp.fy = y;
+            sp.fw = (int)std::lround(w / k); sp.fh = (int)std::lround(h / k);
+            band.spec = sp;
+        });
+        if (overBar && g_bar) g_bar->ReloadBands();
+    }
+
+    void Menu(int rx, int ry)
+    {
+        std::string folder = band.spec.folder, dir = band.dir;
+        MenuItem text; text.text = "Show Text"; text.check = band.spec.text ? 1 : 0;
+        text.action = [folder] {
+            Toolbars::Edit(folder, [](Toolbars::Spec& sp) { sp.text = !sp.text; sp.fw = sp.fh = 0; });
+            if (g_bar) g_bar->ReloadBands();
+        };
+        MenuItem open; open.text = "Open Folder"; open.disabled = folder == ":links";
+        open.action = [dir] { Apps::Open(dir); };
+        MenuItem dock; dock.text = "Dock to Taskbar";
+        dock.action = [folder] {
+            Toolbars::Edit(folder, [](Toolbars::Spec& sp) { sp.floating = false; });
+            if (g_bar) g_bar->ReloadBands();
+        };
+        MenuItem close; close.text = "Close Toolbar";
+        close.action = [folder] { Toolbars::Toggle(folder); if (g_bar) g_bar->ReloadBands(); };
+        Popups::ShowMenu({ text, MenuItem::Sep(), open, dock, MenuItem::Sep(), close }, rx, ry);
+    }
+
+    void onEvent(XEvent& ev) override
+    {
+        if (dnd.Handle(ev)) return;
+        switch (ev.type) {
+        case Expose: if (ev.xexpose.count == 0) redraw(); break;
+        case ConfigureNotify:
+            if (ev.xconfigure.width != w || ev.xconfigure.height != h) { w = ev.xconfigure.width; h = ev.xconfigure.height; redraw(); }
+            // moved or resized: remember it a moment after it settles
+            if (saveTimer) Timers::Cancel(saveTimer);
+            saveTimer = Timers::Add(700, [this] { saveTimer = 0; Remember(); });
+            break;
+        case ClientMessage:
+            if ((Atom)ev.xclient.data.l[0] == X::A("WM_DELETE_WINDOW")) {
+                std::string folder = band.spec.folder;
+                Timers::Add(0, [folder] { Toolbars::Toggle(folder); if (g_bar) g_bar->ReloadBands(); });
+            }
+            break;
+        case MotionNotify: {
+            int i = At(ev.xmotion.x, ev.xmotion.y);
+            if (i != hot) {
+                hot = i;
+                redraw();
+                Tooltip::Hide();
+                if (i >= 0 && !band.spec.text) {
+                    int rx, ry;
+                    ScreenPos(rx, ry);
+                    const Rect& r = band.items[i].rc;
+                    Tooltip::Show(band.items[i].text, rx + r.x + r.w / 2, ry + r.bottom() + S(22));
+                }
+            }
+            break;
+        }
+        case LeaveNotify: hot = -1; Tooltip::Hide(); redraw(); break;
+        case ButtonPress:
+            Tooltip::Hide();
+            if (ev.xbutton.button == 1 && hot >= 0) { pressed = true; redraw(); }
+            if (ev.xbutton.button == 3) Menu(ev.xbutton.x_root, ev.xbutton.y_root);
+            break;
+        case ButtonRelease:
+            if (ev.xbutton.button == 1 && pressed) {
+                pressed = false;
+                int i = At(ev.xbutton.x, ev.xbutton.y);
+                redraw();
+                if (i >= 0 && i == hot && !band.items[i].folder.empty()) {
+                    int sx, sy;
+                    ScreenPos(sx, sy);
+                    Popups::ShowMenu(FolderContentsMenu(band.items[i].folder), sx + band.items[i].rc.x, sy + band.items[i].rc.bottom());
+                } else if (i >= 0 && i == hot && band.items[i].action) band.items[i].action();
+            }
+            break;
+        }
+    }
+};
+
+std::vector<FloatBar*> g_floats;
+
+void OpenFloat(const Toolbars::Spec& sp)
+{
+    FloatBar* f = new FloatBar();
+    f->band = MakeBand(sp);
+    int nw, nh;
+    f->NaturalSize(nw, nh);
+    double k = S(1000) / 1000.0;
+    if (sp.fw > 0 && sp.fh > 0) { nw = (int)std::lround(sp.fw * k); nh = (int)std::lround(sp.fh * k); }
+    f->create(sp.fx, sp.fy, nw, nh, false,
+              ButtonPressMask | ButtonReleaseMask | PointerMotionMask | LeaveWindowMask);
+    XStoreName(dpy, f->win, f->band.title.c_str());
+    XChangeProperty(dpy, f->win, X::A("_NET_WM_NAME"), X::A("UTF8_STRING"), 8, PropModeReplace,
+                    (const unsigned char*)f->band.title.c_str(), (int)f->band.title.size());
+    X::SetWindowType(f->win, "_NET_WM_WINDOW_TYPE_UTILITY");
+    X::SetStates(f->win, { "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER" });
+    Atom del = X::A("WM_DELETE_WINDOW");
+    XSetWMProtocols(dpy, f->win, &del, 1);
+    XSizeHints sh{};
+    sh.flags = USPosition | PPosition | PMinSize;
+    sh.x = sp.fx; sh.y = sp.fy;
+    sh.min_width = S(40); sh.min_height = S(32);
+    XSetWMNormalHints(dpy, f->win, &sh);
+    XWMHints wh{};
+    wh.flags = InputHint;
+    wh.input = False;   // like the taskbar, it never takes the keyboard
+    XSetWMHints(dpy, f->win, &wh);
+    f->dnd.Enable(f->win);
+    f->dnd.onOver = [f](int, int) { if (!f->dropOver) { f->dropOver = true; f->redraw(); } return true; };
+    f->dnd.onLeave = [f] { if (f->dropOver) { f->dropOver = false; f->redraw(); } };
+    f->dnd.onDrop = [f](const std::vector<std::string>& paths, int, int) {
+        bool ok = DropInto(f->band, paths);
+        Timers::Add(300, [] { ReloadFloaterItems(); });
+        return ok;
+    };
+    f->show();
+    XMoveWindow(dpy, f->win, sp.fx, sp.fy);
+    g_floats.push_back(f);
+}
+
+} // namespace
+
+// Keeps a window per floating toolbar: new ones open, gone ones close, others stay put.
+void Bar::Floaters()
+{
+    auto specs = Toolbars::Load();
+    for (size_t i = 0; i < g_floats.size();) {
+        FloatBar* f = g_floats[i];
+        auto it = std::find_if(specs.begin(), specs.end(), [&](const Toolbars::Spec& sp) {
+            return sp.floating && sp.folder == f->band.spec.folder && sp.text == f->band.spec.text;
+        });
+        if (it == specs.end()) {
+            if (f->saveTimer) Timers::Cancel(f->saveTimer);
+            delete f;
+            g_floats.erase(g_floats.begin() + i);
+        } else {
+            f->band.spec = *it;
+            ++i;
+        }
+    }
+    for (auto& sp : specs) {
+        if (!sp.floating) continue;
+        bool open = std::any_of(g_floats.begin(), g_floats.end(), [&](FloatBar* f) { return f->band.spec.folder == sp.folder; });
+        if (!open) OpenFloat(sp);
+    }
+}
+
+namespace {
+
+std::vector<std::string> AllBandFolders()
+{
+    std::vector<std::string> v;
+    if (g_bar) for (auto& b : g_bar->bands) v.push_back(b.dir);
+    for (auto* f : g_floats) v.push_back(f->band.dir);
+    return v;
+}
+
+void ReloadFloaterItems()
+{
+    for (auto* f : g_floats) {
+        f->band.items = BandItems(f->band.spec.folder, f->band.dir);
+        f->hot = -1;
+        f->redraw();
+    }
+}
+
 } // namespace
 
 namespace Panel {
@@ -1448,6 +1960,23 @@ void Create()
     Place(w);
 
     g_bar->bands = LoadBands();
+    g_bar->dnd.Enable(w);
+    g_bar->dnd.onOver = [](int x, int y) {
+        int found = -1;
+        for (size_t i = 0; i < g_bar->bands.size(); ++i) if (g_bar->bands[i].rc.contains(x, y)) found = (int)i;
+        if (found != g_bar->dropBand) { g_bar->dropBand = found; g_bar->redraw(); }
+        return found >= 0;
+    };
+    g_bar->dnd.onLeave = [] { if (g_bar->dropBand >= 0) { g_bar->dropBand = -1; g_bar->redraw(); } };
+    g_bar->dnd.onDrop = [](const std::vector<std::string>& paths, int x, int y) {
+        for (auto& b : g_bar->bands)
+            if (b.rc.contains(x, y)) {
+                bool ok = DropInto(b, paths);
+                Timers::Add(300, [] { g_bar->ReloadBands(); });
+                return ok;
+            }
+        return false;
+    };
     g_bar->UpdateClock();
     g_bar->show();
     g_bar->AcquireTray();
@@ -1477,15 +2006,16 @@ void Create()
             lastToolbars = now;
             g_bar->ReloadBands();
         }), nullptr);
+    g_bar->Floaters();
     Timers::Add(3000, [] {
         // cheap rescan: a folder's entry count or modification time changed
         static std::string sig;
         std::string now;
-        for (auto& b : g_bar->bands) {
+        for (auto& b : AllBandFolders()) {
             struct stat st;
-            if (stat(b.dir.c_str(), &st) == 0) now += std::to_string(st.st_mtime) + ";";
+            if (stat(b.c_str(), &st) == 0) now += std::to_string(st.st_mtime) + ";";
         }
-        if (!sig.empty() && now != sig) g_bar->ReloadBands();
+        if (!sig.empty() && now != sig) { g_bar->ReloadBands(); ReloadFloaterItems(); }
         sig = now;
     }, true);
 }

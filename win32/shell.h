@@ -117,6 +117,10 @@ namespace Taskbar {
     void Relayout();
     RECT StartButtonScreenRect();
     int  Edge();                         // 0 bottom, 1 top, 2 left, 3 right
+    // Shows a popup menu from a click on the bar, kept clear of the bar (which is always on top
+    // and would otherwise cover the menu's lower part). Returns the command, as TPM_RETURNCMD.
+    UINT TrackMenu(HMENU m, POINT screen);
+    POINT MenuAnchor(POINT screen);      // the bar's inner edge at that point: where its menus open
     // Where a Start menu of w x h opens: beside the Start button, away from the bar's edge.
     void PlaceMenu(int w, int h, int& x, int& y);
 }
