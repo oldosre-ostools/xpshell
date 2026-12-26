@@ -1293,6 +1293,7 @@ void BarMenu(POINT screen)
             std::string err;
             if (Skin::Load(e.dir.empty() ? e.name : e.dir, err)) {
                 XpTheme::SetSetting("Theme", e.name);
+                g_cfg.themeArg.clear();
                 StartMenu::Hide();
                 Taskbar::Reposition();   // the new theme's bar may be taller or shorter
                 Taskbar::Relayout();
@@ -1398,7 +1399,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (wp == TIMER_CLOCK) {
             std::wstring c = ClockText();
             if (c != g_clock) { g_clock = c; Layout(); InvalidateRect(hwnd, nullptr, FALSE); }
-        } else {
+        } else if (!SessionWatch::OnTimer(wp)) {
             Tray::OnTimer(wp);
         }
         return 0;
@@ -1718,6 +1719,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == ABN_POSCHANGED) Taskbar::Reposition();
         return 0;
 
+    case WM_WTSSESSION_CHANGE:
+        SessionWatch::OnChange(wp);
+        return 0;
+
     case WM_DISPLAYCHANGE:
         Taskbar::Reposition();
         if (g_cfg.wantDesktop) Desktop::Reposition();
@@ -1871,6 +1876,7 @@ bool Create()
     if (auto f = (RegFn)(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "RegisterShellHookWindow"))
         if (f(h)) g_shellHookMsg = RegisterWindowMessageW(L"SHELLHOOK");
 
+    SessionWatch::Start(h);
     if (ownTray) Tray::Init(h);
     Reposition();
     ShowWindow(h, SW_SHOWNOACTIVATE);

@@ -44,6 +44,8 @@ struct Config {
     bool underWine   = false;
     std::wstring wineVersion;
     int  exitCode    = 0;      // returned from wWinMain
+    std::wstring modeArgs;     // --shell/--launcher and desktop options, for a restarted copy
+    std::wstring themeArg;     // --theme from the command line, until another theme is chosen
 };
 
 extern Config    g_cfg;
@@ -204,4 +206,14 @@ namespace Session {
 namespace Hotkeys {
     void Install();
     void Remove();
+    void Reset();                        // forget held keys and hook again, if installed
+}
+
+// Restarts xpshell when its session is connected again (user switching, Remote Desktop).
+namespace SessionWatch {
+    constexpr UINT_PTR TIMER_REGISTER = 0x7C01, TIMER_RESTART = 0x7C02;
+    void Start(HWND taskbar);
+    void OnChange(WPARAM event);         // WM_WTSSESSION_CHANGE
+    bool OnTimer(UINT_PTR id);
+    void WaitForPrevious(DWORD pid);     // in the new copy: until the old one is gone
 }

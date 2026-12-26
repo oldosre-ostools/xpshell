@@ -61,6 +61,11 @@ To undo it, delete that value, from xpshell's Run dialog or Task Manager → Run
 reg delete "HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" /v Shell /f
 ```
 
+When you come back to a disconnected session (Remote Desktop, or switching users), xpshell restarts
+itself about two seconds after the session is connected, to pick up the new screen and DPI. Your
+programs keep running and startup programs are not run again. It waits while one of its own dialogs,
+such as Run or a file copy, is open. Locking and unlocking alone does not restart it.
+
 ## Wine
 
 ```

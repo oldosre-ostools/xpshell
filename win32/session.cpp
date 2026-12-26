@@ -1,4 +1,5 @@
 #include "skin.h"
+#include <wtsapi32.h>
 
 namespace {
 
@@ -421,4 +422,112 @@ void Remove()
 {
     if (g_hook) { UnhookWindowsHookEx(g_hook); g_hook = nullptr; }
 }
+void Reset()
+{
+    // The key-up of Win+L goes to the lock screen: without this, Win would count as held (and
+    // every key be swallowed) after unlocking. Windows also drops hooks that were too slow.
+    g_winDown = g_winCombo = false;
+    if (g_hook) { Remove(); Install(); }
 }
+}
+
+// ---- user switching and Remote Desktop --------------------------------------
+
+namespace {
+
+bool g_restartPending = false;
+
+// Programs' dialogs in our process (Run, file copy progress, Properties) and our own ones.
+BOOL CALLBACK FindDialog(HWND h, LPARAM lp)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(h)) return TRUE;
+    wchar_t cls[64] = L"";
+    GetClassNameW(h, cls, 64);
+    if (!lstrcmpiW(cls, L"XPShell_FloatBar")) return TRUE;
+    bool caption = (GetWindowLongW(h, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+    if (!caption && lstrcmpiW(cls, L"XPShell_Box")) return TRUE;
+    *(bool*)lp = true;
+    return FALSE;
+}
+
+bool DialogOpen()
+{
+    bool open = false;
+    EnumWindows(FindDialog, (LPARAM)&open);
+    return open;
+}
+
+// Starts a new copy, which waits for this one to exit. Returns only if that failed.
+void RestartSelf()
+{
+    wchar_t exe[4096];
+    DWORD n = GetModuleFileNameW(nullptr, exe, 4096);
+    if (!n || n >= 4096) return;
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" " + g_cfg.modeArgs +
+                       L" --restarted " + std::to_wstring(GetCurrentProcessId());
+    if (!g_cfg.themeArg.empty()) {
+        cmd += L" --theme \"" + g_cfg.themeArg;
+        for (size_t i = g_cfg.themeArg.size(); i-- > 0 && g_cfg.themeArg[i] == L'\\';) cmd += L'\\';
+        cmd += L'"';
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    Hotkeys::Remove();
+    DestroyWindow(Taskbar::Window());   // gives an AppBar's space back
+    ExitProcess(0);                     // not WM_QUIT: a menu's or dialog's own loop could take it
+}
+
+} // namespace
+
+namespace SessionWatch {
+
+void Start(HWND taskbar)
+{
+    // Fails while the session service is still starting, early in a sign-in: try again later.
+    if (WTSRegisterSessionNotification(taskbar, NOTIFY_FOR_THIS_SESSION)) KillTimer(taskbar, TIMER_REGISTER);
+    else SetTimer(taskbar, TIMER_REGISTER, 5000, nullptr);
+}
+
+void OnChange(WPARAM event)
+{
+    HWND tb = Taskbar::Window();
+    Hotkeys::Reset();
+    switch (event) {
+    case WTS_CONSOLE_CONNECT: case WTS_REMOTE_CONNECT:
+        g_restartPending = true;
+        break;
+    case WTS_CONSOLE_DISCONNECT: case WTS_REMOTE_DISCONNECT:
+        g_restartPending = false;
+        KillTimer(tb, TIMER_RESTART);
+        break;
+    }
+    // The screen size and DPI settle, and an unlock may follow: restart once, after the last event.
+    if (g_restartPending) SetTimer(tb, TIMER_RESTART, 2000, nullptr);
+}
+
+bool OnTimer(UINT_PTR id)
+{
+    if (id == TIMER_REGISTER) { Start(Taskbar::Window()); return true; }
+    if (id != TIMER_RESTART) return false;
+    if (DialogOpen()) return true;      // the timer keeps running: ask again until it is closed
+    KillTimer(Taskbar::Window(), TIMER_RESTART);
+    g_restartPending = false;
+    RestartSelf();
+    return true;
+}
+
+void WaitForPrevious(DWORD pid)
+{
+    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!p) return;                     // already gone
+    WaitForSingleObject(p, 10000);
+    CloseHandle(p);
+}
+
+} // namespace SessionWatch

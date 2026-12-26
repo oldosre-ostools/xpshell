@@ -14,7 +14,8 @@ HWND g_desk = nullptr, g_lv = nullptr;
 HBITMAP g_wall = nullptr;
 std::vector<DeskItem> g_items;
 std::vector<HANDLE> g_watch;
-constexpr UINT_PTR TIMER_REFRESH = 1;
+size_t g_watchWanted = 0;
+constexpr UINT_PTR TIMER_REFRESH = 1, TIMER_REWATCH = 2;
 
 // ---- wallpaper --------------------------------------------------------------
 
@@ -186,6 +187,8 @@ void LayoutList()
     ListView_Arrange(g_lv, LVA_DEFAULT);
 }
 
+void Watch();
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -210,6 +213,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_TIMER:
         if (wp == TIMER_REFRESH) { KillTimer(hwnd, TIMER_REFRESH); Populate(); }
+        if (wp == TIMER_REWATCH) {
+            Watch();
+            if (g_watch.size() >= g_watchWanted) { KillTimer(hwnd, TIMER_REWATCH); Populate(); }
+        }
         return 0;
 
     case WM_NOTIFY: {
@@ -296,6 +303,7 @@ bool Create()
     LayoutList();
     Populate();
     Watch();
+    g_watchWanted = g_watch.size();
     SetWindowPos(g_desk, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     return true;
 }
@@ -328,7 +336,14 @@ int WaitHandles(HANDLE* out, int max)
 
 void OnWaitHandle(HANDLE h)
 {
-    FindNextChangeNotification(h);
+    if (!FindNextChangeNotification(h)) {
+        // The folder went away (a redirected Desktop on a lost network drive). The handle may stay
+        // signalled, so stop waiting on it and watch the folder again once it is back.
+        FindCloseChangeNotification(h);
+        g_watch.erase(std::remove(g_watch.begin(), g_watch.end(), h), g_watch.end());
+        SetTimer(g_desk, TIMER_REWATCH, 30000, nullptr);
+        return;
+    }
     SetTimer(g_desk, TIMER_REFRESH, 400, nullptr);  // coalesce bursts of file events
 }
 

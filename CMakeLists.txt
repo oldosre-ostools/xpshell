@@ -12,7 +12,7 @@ if(WIN32)
     win32/fxplat.cpp win32/skin.cpp common/theme.cpp common/msstyles.cpp common/msskin.cpp common/rbskin.cpp common/retrobar.cpp common/openshell.cpp common/emoji.cpp win32/emoji.cpp win32/xpshell.rc)
   target_compile_definitions(xpshell PRIVATE UNICODE _UNICODE NOMINMAX _WIN32_WINNT=0x0601 WINVER=0x0601)
   target_link_libraries(xpshell PRIVATE comctl32 shell32 shlwapi ole32 oleaut32 uuid msimg32 comdlg32 d2d1 dwrite
-                        windowscodecs gdi32 user32 advapi32)
+                        windowscodecs gdi32 user32 advapi32 wtsapi32)
   if(MINGW)
     target_link_options(xpshell PRIVATE -municode -static -static-libgcc -static-libstdc++)
   elseif(MSVC)

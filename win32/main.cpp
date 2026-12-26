@@ -27,6 +27,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
 
     int forceShell = -1, forceDesktop = -1;
     std::wstring themeArg;
+    DWORD previous = 0;   // set when a running xpshell restarted itself
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; argv && i < argc; ++i) {
@@ -36,9 +37,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
         else if (a == L"--desktop") forceDesktop = 1;
         else if (a == L"--no-desktop") forceDesktop = 0;
         else if (a == L"--theme" && i + 1 < argc) themeArg = argv[++i];
+        else if (a == L"--restarted" && i + 1 < argc) previous = wcstoul(argv[++i], nullptr, 10);   // internal
         else { Usage(); LocalFree(argv); return 2; }
     }
     if (argv) LocalFree(argv);
+    if (previous) SessionWatch::WaitForPrevious(previous);
 
     // Default: on Windows we become the shell only if nothing else is (explorer replaced
     // via the Winlogon "Shell" value). Under Wine, Wine's own explorer.exe always owns the
@@ -47,9 +50,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     else g_cfg.shellMode = !g_cfg.underWine && GetShellWindow() == nullptr &&
                            FindWindowW(L"Shell_TrayWnd", nullptr) == nullptr;
     g_cfg.wantDesktop = forceDesktop >= 0 ? forceDesktop == 1 : g_cfg.shellMode;
+    g_cfg.modeArgs = std::wstring(g_cfg.shellMode ? L"--shell" : L"--launcher") +
+                     (g_cfg.wantDesktop ? L" --desktop" : L" --no-desktop");
+    g_cfg.themeArg = themeArg;
 
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\xpshell-single-instance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (previous) return 0;   // Winlogon restarted the shell before we got here
         // Second launch just pops the Start menu of the running instance.
         HWND other = FindWindowW(nullptr, L"xpshell taskbar");
         if (other) PostMessageW(other, WM_XP_TOGGLESTART, 0, 0);
@@ -100,10 +107,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
         HANDLE handles[8];
         int n = g_cfg.wantDesktop ? Desktop::WaitHandles(handles, 8) : 0;
         DWORD r = MsgWaitForMultipleObjectsEx(n, handles, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        if (r < WAIT_OBJECT_0 + (DWORD)n) {
-            Desktop::OnWaitHandle(handles[r - WAIT_OBJECT_0]);
-            continue;
-        }
+        // Then always pump messages too, so a busy folder can't freeze the taskbar.
+        if (r < WAIT_OBJECT_0 + (DWORD)n) Desktop::OnWaitHandle(handles[r - WAIT_OBJECT_0]);
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) goto done;
