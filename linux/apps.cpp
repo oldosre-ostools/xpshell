@@ -1,4 +1,6 @@
 #include "xp.h"
+#include <glib.h>
+#include <glib/gstdio.h>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -135,7 +137,7 @@ std::string ConfigDir()
 {
     const char* x = getenv("XDG_CONFIG_HOME");
     std::string d = (x && *x ? x : Home() + "/.config") + std::string("/xpshell");
-    mkdir(d.c_str(), 0755);
+    g_mkdir_with_parents(d.c_str(), 0755);   // ~/.config may not exist yet
     return d;
 }
 

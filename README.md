@@ -297,6 +297,8 @@ FSearch; Help runs Yelp or KHelpCenter. Entries whose tool is missing are greyed
 
 ## Wallpaper
 
+Right-click the desktop and untick **Show Desktop Icons** to hide the icons and keep the wallpaper.
+
 Right-click the desktop and choose **Desktop Background...** (also under the classic Start
 menu's **Settings**). The dialog follows the Desktop tab of XP's Display Properties: a monitor
 preview, the list of backgrounds, **Browse...**, **Position** (Fill, Fit, Stretch, Center, Tile,

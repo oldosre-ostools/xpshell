@@ -1,4 +1,5 @@
 #include "shell.h"
+#include "../common/theme.h"
 #include <wincodec.h>
 #include <cmath>
 
@@ -65,10 +66,13 @@ void AddPidl(PIDLIST_ABSOLUTE pidl, int order)
     g_items.push_back(DeskItem{ pidl, sfi.szDisplayName, order });
 }
 
+bool ShowIcons() { return XpTheme::Setting("DesktopIcons", "1") != "0"; }
+
 void Populate()
 {
     ListView_DeleteAllItems(g_lv);
     ClearItems();
+    if (!ShowIcons()) return;   // just the wallpaper; the empty list still opens the desktop's menu
 
     const std::pair<int, int> specials[] = { { CSIDL_PERSONAL, 0 }, { CSIDL_DRIVES, 1 }, { CSIDL_BITBUCKET, 3 } };
     for (auto& s : specials) {
@@ -151,9 +155,11 @@ void ItemContextMenu(DeskItem* item, POINT pt)
 
 void BackgroundMenu(POINT pt)
 {
-    enum { ID_REFRESH = 1, ID_ARRANGE, ID_PROPS, ID_BACKGROUND };
+    enum { ID_REFRESH = 1, ID_ARRANGE, ID_PROPS, ID_BACKGROUND, ID_ICONS };
+    bool icons = ShowIcons();
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, ID_ARRANGE, L"Arrange &Icons");
+    AppendMenuW(m, MF_STRING | (icons ? 0 : MF_GRAYED), ID_ARRANGE, L"Arrange &Icons");
+    AppendMenuW(m, MF_STRING | (icons ? MF_CHECKED : 0), ID_ICONS, L"Show &Desktop Icons");
     AppendMenuW(m, MF_STRING, ID_REFRESH, L"R&efresh");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_BACKGROUND, L"Desktop &Background...");
@@ -163,6 +169,7 @@ void BackgroundMenu(POINT pt)
     switch (cmd) {
     case ID_REFRESH: Populate(); break;
     case ID_ARRANGE: ListView_Arrange(g_lv, LVA_DEFAULT); break;
+    case ID_ICONS:   XpTheme::SetSetting("DesktopIcons", icons ? "0" : "1"); Populate(); break;
     case ID_PROPS:   Platform::Launch(L"control.exe", L"desk.cpl", g_desk); break;
     case ID_BACKGROUND: Wallpaper::ShowDialog(nullptr); break;
     }

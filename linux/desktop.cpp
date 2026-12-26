@@ -1,5 +1,6 @@
 // Desktop window: wallpaper plus icons for ~/Desktop, like win32/desktop.cpp.
 #include "xp.h"
+#include "../common/theme.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -48,6 +49,8 @@ std::string MimeIcon(const std::string& path, bool dir)
     if (ext == "doc" || ext == "docx" || ext == "odt") return "x-office-document";
     return "text-x-generic";
 }
+
+bool ShowIcons() { return XpTheme::Setting("DesktopIcons", "1") != "0"; }
 
 class Desk : public XWin {
 public:
@@ -132,6 +135,8 @@ public:
     {
         icons.clear();
         sel = -1;
+        dir = Apps::UserDir("XDG_DESKTOP_DIR", "Desktop");
+        if (!ShowIcons()) { redraw(); return; }   // just the wallpaper
         auto special = [&](const char* name, const char* icon, const std::string& target) {
             Icon i; i.name = name; i.icon = icon; i.target = target; i.special = true;
             icons.push_back(i);
@@ -140,7 +145,6 @@ public:
         special("My Computer", "computer", "computer:///");
         special("Recycle Bin", "user-trash", "trash:///");
 
-        dir = Apps::UserDir("XDG_DESKTOP_DIR", "Desktop");
         std::vector<Icon> files;
         if (DIR* d = opendir(dir.c_str())) {
             while (dirent* e = readdir(d)) {
@@ -246,6 +250,10 @@ public:
     void BackgroundMenu(int rx, int ry)
     {
         MenuItem arrange; arrange.text = "Arrange Icons"; arrange.action = [this] { Populate(); };
+        bool shown = ShowIcons();
+        arrange.disabled = !shown;
+        MenuItem show; show.text = "Show Desktop Icons"; show.check = shown ? 1 : 0;
+        show.action = [this, shown] { XpTheme::SetSetting("DesktopIcons", shown ? "0" : "1"); Populate(); };
         MenuItem refresh; refresh.text = "Refresh"; refresh.action = [this] { Populate(); };
         MenuItem term; term.text = "Open Terminal Here";
         term.action = [this] {
@@ -258,7 +266,7 @@ public:
         props.action = [] {
             Apps::Spawn("mate-appearance-properties || gnome-control-center background || xdg-open ~/.config/xpshell");
         };
-        Popups::ShowMenu({ arrange, refresh, MenuItem::Sep(), term, MenuItem::Sep(), bg, props }, rx, ry);
+        Popups::ShowMenu({ arrange, show, refresh, MenuItem::Sep(), term, MenuItem::Sep(), bg, props }, rx, ry);
     }
 
     void onEvent(XEvent& ev) override
